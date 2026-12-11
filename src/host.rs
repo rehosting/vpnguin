@@ -542,9 +542,46 @@ async fn forward_udp_to_client(
             .await
             .context("unable to read datagram")?;
         socket
-            .send_to(&buffer, &client_address)
+            .send_to(&buffer[..n], &client_address)
             .await
             .context("unable to send datagram")?;
         pcap_logger.log_packet(&buffer[..n], Transport::Udp, internal_address, peer_address, None, GuestToHost).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A guest reply arriving over vsock as `[u16 len][payload]` must reach the
+    /// external UDP client as exactly `payload`, not as the whole receive buffer.
+    #[tokio::test]
+    async fn udp_reply_to_client_is_payload_length() {
+        let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_address = client.local_addr().unwrap();
+        let internal_address: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+
+        let (mut guest_end, host_end) = tokio::io::duplex(64);
+        let payload = b"pong";
+        guest_end.write_u16(payload.len() as u16).await.unwrap();
+        guest_end.write_all(payload).await.unwrap();
+
+        tokio::spawn(forward_udp_to_client(
+            proxy,
+            Box::new(host_end),
+            client_address,
+            Arc::new(PcapLogger::new(&None)),
+            internal_address,
+            client_address,
+        ));
+
+        let mut buf = [0u8; 65535];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.recv(&mut buf))
+            .await
+            .expect("no reply forwarded to the client")
+            .unwrap();
+        assert_eq!(n, payload.len(), "reply padded to the receive buffer size");
+        assert_eq!(&buf[..n], payload);
     }
 }
