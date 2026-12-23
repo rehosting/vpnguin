@@ -3,10 +3,7 @@ use crate::{write_event, Host, HostRequest, Transport, PacketDirection::{GuestTo
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::{
-    collections::{
-        hash_map::Entry::{Occupied, Vacant},
-        HashMap,
-    },
+    collections::HashMap,
     net::SocketAddr,
     sync::Arc,
     path::PathBuf,
@@ -14,13 +11,21 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, UdpSocket, UnixStream},
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::mpsc::{channel, error::TrySendError, Receiver, Sender},
+    task::JoinSet,
+    time::{sleep, Duration},
 };
 use tokio_vsock::{VsockAddr, VsockStream};
 use tokio::fs::OpenOptions;
 
 mod pcap_logger;
 use pcap_logger::PcapLogger;
+
+/// Datagrams held for one UDP client while the guest is slow to take them. More
+/// than that are lost, like on any full link.
+const UDP_QUEUE: usize = 256;
+/// Pause after a failed UDP receive, so that an error that stays cannot spin.
+const UDP_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 pub(crate) trait IntoSplit {
     fn socksplit(self: Box<Self>) -> (Box<dyn AsyncRead + Unpin + Send>, Box<dyn AsyncWrite + Unpin + Send>);
@@ -423,40 +428,63 @@ async fn execute_udp_proxy(
     );
 
     let socket = Arc::new(socket);
-    let mut buffer = [0u8; 8192];
+    let mut buffer = vec![0u8; 8192];
     let mut clients: HashMap<SocketAddr, Sender<Vec<u8>>> = HashMap::new();
+    let mut tasks: JoinSet<SocketAddr> = JoinSet::new();
     loop {
-        // Wait for a datagram
-        let (n, client_address) = socket
-            .recv_from(&mut buffer)
-            .await
-            .context("unable to receive client datagram")?;
-        let q = match clients.entry(client_address) {
-            Occupied(e) => e.get().clone(),
-            Vacant(e) => {
-                let command = command.clone();
-                let socket = socket.clone();
-                let (q_tx, q_rx) = channel(16);
-                let pcap_logger = pcap_logger.clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        forward_udp_client(command, socket, client_address, internal_address, source_address, q_rx, Arc::new(pcap_logger))
-                            .await
-                    {
-                        error!(
-                            client = client_address.to_string(),
-                            "unable to forward udp client: {e}"
-                        );
+        let (n, client_address) = tokio::select! {
+            // Wait for a datagram
+            datagram = socket.recv_from(&mut buffer) => match datagram {
+                Ok(x) => x,
+                Err(e) => {
+                    error!("unable to receive client datagram: {e}");
+                    sleep(UDP_ERROR_PAUSE).await;
+                    continue;
+                }
+            },
+            // Forget a client whose task has ended. Its address may already belong
+            // to a newer task, whose queue is open.
+            Some(ended) = tasks.join_next() => {
+                if let Ok(client_address) = ended {
+                    if clients.get(&client_address).is_some_and(|q| q.is_closed()) {
+                        clients.remove(&client_address);
                     }
-                });
-                e.insert(q_tx).clone()
+                }
+                continue;
             }
         };
 
-        // Forward to the dedicated client task
-        if let Err(e) = q.send(buffer[..n].to_vec()).await {
-            error!("unable to forward client datagram to task: {e}");
+        // Forward to the dedicated client task, starting one if there is none.
+        // Never wait for it: one stuck client must not hold up the others.
+        let mut data = buffer[..n].to_vec();
+        if let Some(q) = clients.get(&client_address) {
+            data = match q.try_send(data) {
+                Ok(()) => continue,
+                Err(TrySendError::Full(_)) => {
+                    debug!(client = client_address.to_string(), "client datagram lost: queue full");
+                    continue;
+                }
+                Err(TrySendError::Closed(data)) => data,
+            };
         }
+        let (q_tx, q_rx) = channel(UDP_QUEUE);
+        let _ = q_tx.try_send(data); // new and empty, so there is room
+        clients.insert(client_address, q_tx);
+        let command = command.clone();
+        let socket = socket.clone();
+        let pcap_logger = Arc::new(pcap_logger.clone());
+        tasks.spawn(async move {
+            if let Err(e) =
+                forward_udp_client(command, socket, client_address, internal_address, source_address, q_rx, pcap_logger)
+                    .await
+            {
+                error!(
+                    client = client_address.to_string(),
+                    "unable to forward udp client: {e:#}"
+                );
+            }
+            client_address
+        });
     }
 }
 
@@ -501,25 +529,34 @@ async fn forward_udp_client(
         "forwarding udp datagrams"
     );
 
-    // Forward data
-    let pcap_logger_to_client = pcap_logger.clone();
-    tokio::spawn(async move {
-        if let Err(e) = forward_udp_to_client(socket, vsock_rx, client_address, pcap_logger_to_client, internal_address, source_address).await {
-            error!("unable to forward udp to client: {e}");
+    // Forward data both ways until either end goes away. The connection to the
+    // guest is closed with this function's return, which ends the guest's side.
+    let to_client = forward_udp_to_client(
+        socket,
+        vsock_rx,
+        client_address,
+        pcap_logger.clone(),
+        internal_address,
+        source_address,
+    );
+    let to_guest = async {
+        while let Some(data) = queue.recv().await {
+            vsock_tx
+                .write_u16(data.len() as _)
+                .await
+                .context("unable to write datagram size")?;
+            vsock_tx
+                .write_all(&data)
+                .await
+                .context("unable to write datagram")?;
+            pcap_logger.log_packet(&data, Transport::Udp, source_address, internal_address, None, HostToGuest).await;
         }
-    });
-    while let Some(data) = queue.recv().await {
-        vsock_tx
-            .write_u16(data.len() as _)
-            .await
-            .context("unable to write datagram size")?;
-        vsock_tx
-            .write_all(&data)
-            .await
-            .context("unable to write datagram")?;
-        pcap_logger.log_packet(&data, Transport::Udp, source_address, internal_address, None, HostToGuest).await;
+        Ok(())
+    };
+    tokio::select! {
+        r = to_client => r,
+        r = to_guest => r,
     }
-    Ok(())
 }
 
 /// Forward UDP to client.
@@ -531,20 +568,20 @@ async fn forward_udp_to_client(
     internal_address: SocketAddr,
     peer_address: SocketAddr
 ) -> Result<()> {
-    let mut buffer = [0u8; 8192];
+    let mut buffer = vec![0u8; 8192];
     loop {
         let n = vsock_rx
             .read_u16()
             .await
-            .context("unable to read datagram size")? as _;
+            .context("the guest closed the connection")? as _;
         vsock_rx
             .read_exact(&mut buffer[..n])
             .await
             .context("unable to read datagram")?;
-        socket
-            .send_to(&buffer[..n], &client_address)
-            .await
-            .context("unable to send datagram")?;
+        if let Err(e) = socket.send_to(&buffer[..n], &client_address).await {
+            debug!(client = client_address.to_string(), size = n, "server datagram lost: {e}");
+            continue;
+        }
         pcap_logger.log_packet(&buffer[..n], Transport::Udp, internal_address, peer_address, None, GuestToHost).await;
     }
 }

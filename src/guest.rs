@@ -1,6 +1,7 @@
 //! Guest implementation.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -8,14 +9,16 @@ use crate::wan::{L2Conn, RawConn, WanConn, WanStack};
 use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport};
 use anyhow::{anyhow, Context, Result};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpSocket, TcpStream, UdpSocket},
     select,
 };
 use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
 
-use tokio::time::{timeout, Duration};
+use tokio::time::{sleep, timeout, Duration};
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause after a failed UDP receive, so that an error that stays cannot spin.
+const UDP_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// Execute the guest endpoint.
 pub async fn execute(command: &Guest) -> Result<()> {
@@ -307,11 +310,16 @@ async fn proxy_raw_l2(
 }
 
 /// Process a vsock client.
-async fn process_client(
-    mut vsock: VsockStream,
+///
+/// Generic over the stream so that the tests can drive it without a vsock.
+pub(crate) async fn process_client<S>(
+    mut vsock: S,
     peer_address: VsockAddr,
     ifaces: Arc<HashMap<String, Arc<WanStack>>>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     info!(peer = peer_address.to_string(), "processing client");
 
     // Process the init event
@@ -424,16 +432,15 @@ async fn process_client(
 
 /// Proxy a vsock client over a WAN connection (smoltcp-backed), bridging bytes
 /// between the vsock stream and the WAN socket's channels.
-async fn proxy_tcp_wan(
-    mut vsock: VsockStream,
-    peer_address: VsockAddr,
-    conn: WanConn,
-) -> Result<()> {
+async fn proxy_tcp_wan<S>(vsock: S, peer_address: VsockAddr, conn: WanConn) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let WanConn {
         to_wan,
         mut from_wan,
     } = conn;
-    let (mut vsock_read, mut vsock_write) = vsock.split();
+    let (mut vsock_read, mut vsock_write) = split(vsock);
 
     let vsock_to_wan = async {
         let mut buffer = [0u8; 8192];
@@ -476,12 +483,11 @@ async fn proxy_tcp_wan(
 }
 
 /// Proxy TCP.
-async fn proxy_tcp(
-    mut vsock: VsockStream,
-    peer_address: VsockAddr,
-    mut stream: TcpStream,
-) -> Result<()> {
-    let (mut vsock_read, mut vsock_write) = vsock.split();
+async fn proxy_tcp<S>(vsock: S, peer_address: VsockAddr, mut stream: TcpStream) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut vsock_read, mut vsock_write) = split(vsock);
     let (mut stream_read, mut stream_write) = stream.split();
 
     let vsock_to_stream = async {
@@ -531,58 +537,76 @@ async fn proxy_tcp(
     Ok(())
 }
 
-/// Proxy UDP.
-async fn proxy_udp(
-    mut vsock: VsockStream,
+/// Proxy UDP: one client's datagrams, each as `u16 length || payload` on the
+/// vsock.
+///
+/// The two directions run independently, because a service may answer a datagram
+/// with none, one or many of its own. A datagram the socket refuses is a lost
+/// datagram, as anywhere else in UDP, and does not end the client.
+async fn proxy_udp<S>(
+    vsock: S,
     peer_address: VsockAddr,
     internal_address: SocketAddr,
     source_address: SocketAddr,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     debug!(
         peer = peer_address.to_string(),
         internal = internal_address.to_string(),
         "forwarding udp datagrams"
     );
 
-    let mut buffer = [0u8; 8192];
     let socket = UdpSocket::bind(source_address)
         .await
         .context("unable to bind udp socket")?;
+    let (mut vsock_read, mut vsock_write) = split(vsock);
 
-    loop {
-        debug!("reading client datagram");
-        let n = vsock
-            .read_u16()
-            .await
-            .context("unable to read client datagram size")? as _;
-        vsock
-            .read_exact(&mut buffer[..n])
-            .await
-            .context("unable to read client datagram")?;
-        debug!(
-            peer = peer_address.to_string(),
-            internal = internal_address.to_string(),
-            size = n,
-            "forwarding udp datagram"
-        );
-        socket
-            .send_to(&buffer[..n], &internal_address)
-            .await
-            .context("unable to write client datagram")?;
-        debug!("reading server datagram");
-        let n = socket
-            .recv(&mut buffer)
-            .await
-            .context("unable to read server datagram")?;
-        debug!("forwarding server datagram");
-        // TODO: Buffer this and similar to reduce syscalls if perf becomes an issue
-        vsock
-            .write_u16(n as _)
-            .await
-            .context("unable to write server datagram size")?;
-        vsock
-            .write_all(&buffer[..n])
-            .await
-            .context("unable to write server datagram")?;
+    // Ends when the host closes the client's connection.
+    let to_service = async {
+        let mut buffer = vec![0u8; 8192];
+        loop {
+            let n = match vsock_read.read_u16().await {
+                Ok(n) => n as usize,
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e).context("unable to read client datagram size"),
+            };
+            vsock_read
+                .read_exact(&mut buffer[..n])
+                .await
+                .context("unable to read client datagram")?;
+            if let Err(e) = socket.send_to(&buffer[..n], &internal_address).await {
+                debug!(size = n, "client datagram lost: {e}");
+            }
+        }
+    };
+
+    let to_client = async {
+        let mut buffer = vec![0u8; 8192];
+        loop {
+            let n = match socket.recv(&mut buffer).await {
+                Ok(n) => n,
+                Err(e) => {
+                    debug!("unable to receive server datagram: {e}");
+                    sleep(UDP_ERROR_PAUSE).await;
+                    continue;
+                }
+            };
+            // TODO: Buffer this and similar to reduce syscalls if perf becomes an issue
+            vsock_write
+                .write_u16(n as _)
+                .await
+                .context("unable to write server datagram size")?;
+            vsock_write
+                .write_all(&buffer[..n])
+                .await
+                .context("unable to write server datagram")?;
+        }
+    };
+
+    select! {
+        r = to_service => r,
+        r = to_client => r,
     }
 }

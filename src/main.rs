@@ -29,6 +29,9 @@ mod wan_raw;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod wan_l2;
 
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod e2e_tests;
+
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod host {
     use anyhow::{anyhow, Result};
