@@ -449,7 +449,13 @@ where
         stream,
         role: Role::Guest,
         half_closed_idle: HALF_CLOSED_IDLE,
-        chunk: 8192,
+        // A full frame with its length is 8192 bytes, a divisor of the device's
+        // buffer. vhost-device-vsock 0.2.0 damages data that wraps around the end
+        // of that buffer, which it holds for a slow client.
+        chunk: match stream {
+            Stream::Raw => 8192,
+            Stream::Framed => 8192 - 2,
+        },
     };
     relay(split(tcp), split(vsock), &settings, &()).await?;
     debug!(peer = peer_address.to_string(), "Proxy operation completed");
