@@ -1,5 +1,6 @@
 //! Guest implementation.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
@@ -462,6 +463,28 @@ where
     Ok(())
 }
 
+/// Receive one datagram of any length.
+///
+/// Its length is not known before, and a buffer for the longest one in each
+/// client's task is a lot for a small guest. So all tasks of a thread share one.
+async fn receive(socket: &UdpSocket) -> std::io::Result<Vec<u8>> {
+    thread_local! {
+        static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_DATAGRAM]);
+    }
+    loop {
+        socket.readable().await?;
+        let received: std::io::Result<Vec<u8>> = BUFFER.with(|buffer| {
+            let mut buffer = buffer.borrow_mut();
+            let n = socket.try_recv(&mut buffer)?;
+            Ok(buffer[..n].to_vec())
+        });
+        match received {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            received => return received,
+        }
+    }
+}
+
 /// Proxy UDP: one client's datagrams, each as `u16 length || payload` on the
 /// vsock.
 ///
@@ -490,29 +513,27 @@ where
 
     // Ends when the host closes the client's connection.
     let to_service = async {
-        // As long as the length field can say, so no length is out of range.
-        let mut buffer = vec![0u8; MAX_DATAGRAM];
         loop {
             let n = match vsock_read.read_u16().await {
                 Ok(n) => n as usize,
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e).context("unable to read client datagram size"),
             };
+            let mut datagram = vec![0u8; n];
             vsock_read
-                .read_exact(&mut buffer[..n])
+                .read_exact(&mut datagram)
                 .await
                 .context("unable to read client datagram")?;
-            if let Err(e) = socket.send_to(&buffer[..n], &internal_address).await {
+            if let Err(e) = socket.send_to(&datagram, &internal_address).await {
                 debug!(size = n, "client datagram lost: {e}");
             }
         }
     };
 
     let to_client = async {
-        let mut buffer = vec![0u8; MAX_DATAGRAM];
         loop {
-            let n = match socket.recv(&mut buffer).await {
-                Ok(n) => n,
+            let datagram = match receive(&socket).await {
+                Ok(datagram) => datagram,
                 Err(e) => {
                     debug!("unable to receive server datagram: {e}");
                     sleep(UDP_ERROR_PAUSE).await;
@@ -521,11 +542,11 @@ where
             };
             // TODO: Buffer this and similar to reduce syscalls if perf becomes an issue
             vsock_write
-                .write_u16(n as _)
+                .write_u16(datagram.len() as _)
                 .await
                 .context("unable to write server datagram size")?;
             vsock_write
-                .write_all(&buffer[..n])
+                .write_all(&datagram)
                 .await
                 .context("unable to write server datagram")?;
         }
