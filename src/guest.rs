@@ -6,8 +6,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::limits::AcceptErrors;
+use crate::relay::{relay, Role, Settings, Stream, HALF_CLOSED_IDLE};
 use crate::wan::{L2Conn, RawConn, WanStack};
-use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport, MAX_DATAGRAM};
+use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport, FRAMED_ACK, MAX_DATAGRAM};
 use anyhow::{anyhow, Context, Result};
 use tokio::{
     io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -334,14 +335,18 @@ where
         Some(req) => req,
         None => return Err(anyhow!("unable to read init event (no event received)")),
     };
-    let HostRequest::Forward {
-        mut internal_address,
-        transport,
-        source_address,
-        iface,
-    } = req
-    else {
-        return Err(anyhow!("control port expects a Forward request"));
+    let (mut internal_address, transport, source_address, iface, stream_kind) = match req {
+        HostRequest::Forward { internal_address, transport, source_address, iface } => {
+            (internal_address, transport, source_address, iface, Stream::Raw)
+        }
+        HostRequest::ForwardFramed { internal_address, source_address, iface } => {
+            vsock
+                .write_u8(FRAMED_ACK)
+                .await
+                .context("unable to acknowledge a framed request")?;
+            (internal_address, Transport::Tcp, source_address, iface, Stream::Framed)
+        }
+        _ => return Err(anyhow!("control port expects a Forward request")),
     };
 
     // Interface-routed forward: ingress on a tap-backed stack so the firmware's
@@ -369,7 +374,7 @@ where
                             .write_u8(crate::wan_status::CONNECTED)
                             .await
                             .context("unable to write status byte")?;
-                        proxy_tcp(vsock, peer_address, conn).await?;
+                        proxy_tcp(vsock, peer_address, conn, stream_kind).await?;
                     }
                     Err(e) => {
                         let code = match e {
@@ -408,7 +413,7 @@ where
             match timeout(CONNECTION_TIMEOUT, socket.connect(internal_address)).await {
                 Ok(Ok(stream)) => {
                     info!("Successfully connected to {}", internal_address);
-                    proxy_tcp(vsock, peer_address, stream).await?;
+                    proxy_tcp(vsock, peer_address, stream, stream_kind).await?;
                 }
                 Ok(Err(e)) => {
                     warn!("Failed to connect to {}: {}", internal_address, e);
@@ -435,57 +440,18 @@ where
 }
 
 /// Proxy TCP, to a kernel socket or to one on an owned interface.
-async fn proxy_tcp<S, T>(vsock: S, peer_address: VsockAddr, stream: T) -> Result<()>
+async fn proxy_tcp<S, T>(vsock: S, peer_address: VsockAddr, tcp: T, stream: Stream) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut vsock_read, mut vsock_write) = split(vsock);
-    let (mut stream_read, mut stream_write) = split(stream);
-
-    let vsock_to_stream = async {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match vsock_read.read(&mut buffer).await {
-                Ok(0) => break, // EOF
-                Ok(n) => {
-                    if stream_write.write_all(&buffer[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        stream_write.shutdown().await
+    let settings = Settings {
+        stream,
+        role: Role::Guest,
+        half_closed_idle: HALF_CLOSED_IDLE,
+        chunk: 8192,
     };
-
-    let stream_to_vsock = async {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match stream_read.read(&mut buffer).await {
-                Ok(0) => {
-                    debug!("TCP stream closed, shutting down vsock");
-                    break; // EOF - TCP stream closed
-                }
-                Ok(n) => {
-                    if vsock_write.write_all(&buffer[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    debug!("Error reading from TCP stream: {:?}", e);
-                    break;
-                }
-            }
-        }
-        vsock_write.shutdown().await
-    };
-
-    select! {
-        _ = vsock_to_stream => {},
-        _ = stream_to_vsock => {},
-    }
-
+    relay(split(tcp), split(vsock), &settings, &()).await?;
     debug!(peer = peer_address.to_string(), "Proxy operation completed");
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Runs the real host half against the real guest half, joined by a stand-in for
 //! the vhost-user vsock device: a Unix socket that speaks its `CONNECT`/`OK`
-//! handshake. No vsock, VM or root is needed.
+//! handshake and closes connections the way it does. No vsock, VM or root is
+//! needed.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -10,14 +11,13 @@ use std::sync::Arc;
 
 use structopt::StructOpt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UdpSocket, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
 use tokio::time::{sleep, timeout, Duration};
 use tokio_vsock::VsockAddr;
 
 use crate::{guest, host, Config};
 
 const LONG: Duration = Duration::from_secs(5);
-const SHORT: Duration = Duration::from_millis(300);
 
 /// Both halves, running. Dropping it leaves the tasks to the test's runtime,
 /// which ends with the test.
@@ -101,6 +101,10 @@ impl Vpn {
 }
 
 /// One connection through the stand-in device.
+///
+/// Like the real device, it cannot pass on a one-sided shutdown: the end of the
+/// Unix socket closes the guest's end completely, and a shutdown by the guest is
+/// ignored until the guest closes its end.
 async fn device_connection(stream: UnixStream, open: Arc<AtomicUsize>) {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -108,13 +112,30 @@ async fn device_connection(stream: UnixStream, open: Arc<AtomicUsize>) {
     let port = line.trim().strip_prefix("CONNECT ").unwrap().to_string();
     stream.write_all(format!("OK {port}\n").as_bytes()).await.unwrap();
 
-    let (guest_end, mut device_end) = tokio::io::duplex(64 * 1024);
+    let (guest_end, device_end) = tokio::io::duplex(64 * 1024);
     open.fetch_add(1, Ordering::SeqCst);
-    tokio::spawn(async move {
+    let guest = tokio::spawn(async move {
         let _ = guest::process_client(guest_end, VsockAddr::new(2, 1), Arc::new(HashMap::new())).await;
         open.fetch_sub(1, Ordering::SeqCst);
     });
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut device_end).await;
+    let (mut from_host, mut to_host) = tokio::io::split(stream);
+    let (mut from_guest, mut to_guest) = tokio::io::split(device_end);
+    let host_to_guest = async {
+        let mut buf = vec![0u8; 4096];
+        while let Ok(n @ 1..) = from_host.read(&mut buf).await {
+            if to_guest.write_all(&buf[..n]).await.is_err() {
+                std::future::pending::<()>().await; // the guest has closed: see below
+            }
+        }
+    };
+    let guest_to_host = async {
+        let _ = tokio::io::copy(&mut from_guest, &mut to_host).await;
+        let _ = guest.await;
+    };
+    tokio::select! {
+        _ = host_to_guest => {}
+        _ = guest_to_host => {}
+    }
 }
 
 async fn udp() -> UdpSocket {
@@ -263,4 +284,173 @@ async fn udp_idle_client_is_closed_and_can_return() {
         assert!(vpn.wait_open(1).await);
         assert!(vpn.wait_open(0).await, "the idle client was never closed");
     }
+}
+
+async fn tcp() -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    (listener, address)
+}
+
+/// A client and a service, connected through both halves.
+async fn tcp_pair(vpn: &Vpn) -> (TcpStream, TcpStream) {
+    let (listener, internal) = tcp().await;
+    let external = vpn.map("tcp", internal).await;
+    let client = TcpStream::connect(external).await.unwrap();
+    // The host half connects to the guest for each client, `map`'s probes too.
+    loop {
+        let (service, _) = timeout(LONG, listener.accept()).await.expect("not forwarded").unwrap();
+        let mut byte = [0u8];
+        let probe = timeout(Duration::from_millis(100), service.peek(&mut byte)).await;
+        if probe.is_err() {
+            return (client, service);
+        }
+    }
+}
+
+async fn read_to_end(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
+    let mut all = Vec::new();
+    timeout(LONG, stream.read_to_end(&mut all)).await.expect("no end of file").unwrap();
+    all
+}
+
+/// The client shuts down its sending side after the request, like `nc -N`.
+#[tokio::test]
+async fn tcp_answer_arrives_after_the_client_stops_sending() {
+    let vpn = Vpn::start(&[]).await;
+    let (mut client, mut service) = tcp_pair(&vpn).await;
+    client.write_all(b"request").await.unwrap();
+    client.shutdown().await.unwrap();
+    assert_eq!(read_to_end(&mut service).await, b"request");
+    sleep(Duration::from_millis(200)).await;
+    service.write_all(b"answer").await.unwrap();
+    drop(service);
+    assert_eq!(read_to_end(&mut client).await, b"answer");
+    drop(client);
+    assert!(vpn.wait_open(0).await, "the connection was not closed");
+}
+
+/// The service stops sending first, and still reads.
+#[tokio::test]
+async fn tcp_service_can_stop_sending_first() {
+    let vpn = Vpn::start(&[]).await;
+    let (mut client, mut service) = tcp_pair(&vpn).await;
+    service.write_all(b"banner").await.unwrap();
+    service.shutdown().await.unwrap();
+    assert_eq!(read_to_end(&mut client).await, b"banner");
+    client.write_all(b"upload").await.unwrap();
+    client.shutdown().await.unwrap();
+    assert_eq!(read_to_end(&mut service).await, b"upload");
+    assert!(vpn.wait_open(0).await, "the connection was not closed");
+}
+
+/// A service that is gone is noticed by a client that only sends.
+#[tokio::test]
+async fn tcp_client_that_only_sends_notices_a_closed_service() {
+    let vpn = Vpn::start(&[]).await;
+    let (mut client, service) = tcp_pair(&vpn).await;
+    drop(service);
+    let sending = async { while client.write_all(b"more").await.is_ok() {
+        sleep(Duration::from_millis(5)).await;
+    } };
+    timeout(LONG, sending).await.expect("the client could send for ever");
+    assert!(vpn.wait_open(0).await, "the connection was not closed");
+}
+
+/// A client that resets its connection takes the guest's side with it.
+#[tokio::test]
+async fn tcp_reset_client_ends_the_connection() {
+    let vpn = Vpn::start(&[]).await;
+    let (client, mut service) = tcp_pair(&vpn).await;
+    assert!(vpn.wait_open(1).await);
+    #[allow(deprecated)]
+    client.set_linger(Some(Duration::ZERO)).unwrap();
+    drop(client);
+    assert_eq!(read_to_end(&mut service).await, b"");
+    assert!(vpn.wait_open(0).await, "the connection was not closed");
+}
+
+/// Much data both ways at once arrives whole, and so does its end.
+#[tokio::test]
+async fn tcp_large_transfers_both_ways_at_once() {
+    fn data(seed: usize) -> Vec<u8> {
+        (0..3_000_000usize).map(|i| (i.wrapping_mul(31) >> 3) as u8 ^ seed as u8).collect()
+    }
+    async fn exchange(stream: TcpStream, send: Vec<u8>) -> Vec<u8> {
+        let (mut read, mut write) = stream.into_split();
+        let sending = async {
+            write.write_all(&send).await.unwrap();
+            write.shutdown().await.unwrap();
+        };
+        let mut got = Vec::new();
+        let (_, r) = tokio::join!(sending, read.read_to_end(&mut got));
+        r.unwrap();
+        got
+    }
+    let vpn = Vpn::start(&[]).await;
+    let (client, service) = tcp_pair(&vpn).await;
+    let both = async { tokio::join!(exchange(client, data(1)), exchange(service, data(2))) };
+    let (at_client, at_service) = timeout(Duration::from_secs(30), both).await.expect("stuck");
+    assert!(at_client == data(2) && at_service == data(1));
+}
+
+/// A guest half from before framed requests refuses them. The host half then
+/// uses the plain request, and plain bytes.
+#[tokio::test]
+async fn host_works_with_an_older_guest() {
+    use crate::{read_event, HostRequest};
+    let vpn = Vpn::start(&[]).await;
+    std::fs::remove_file(vpn.dir.join("vsock")).unwrap();
+    let device = UnixListener::bind(vpn.dir.join("vsock")).unwrap();
+    let old_guest = tokio::spawn(async move {
+        loop {
+            let mut stream = BufReader::new(device.accept().await.unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            stream.write_all(b"OK 1234\n").await.unwrap();
+            let request: Option<HostRequest> = read_event(&mut stream).await.unwrap();
+            if !matches!(request, Some(HostRequest::Forward { .. })) {
+                continue; // what an older guest does with an unknown request
+            }
+            let mut buf = [0u8; 100];
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                continue; // `map`'s probe
+            }
+            stream.write_all(b"got ").await.unwrap();
+            stream.write_all(&buf[..n]).await.unwrap();
+            return;
+        }
+    });
+    let external = vpn.map("tcp", "127.0.0.1:9".parse().unwrap()).await;
+    let mut client = TcpStream::connect(external).await.unwrap();
+    client.write_all(b"plain").await.unwrap();
+    assert_eq!(read_to_end(&mut client).await, b"got plain");
+    old_guest.await.unwrap();
+}
+
+/// A host half from before framed requests gets plain bytes, and the connection
+/// ends with the service.
+#[tokio::test]
+async fn guest_works_with_an_older_host() {
+    use crate::{write_event, HostRequest, Transport};
+    let (listener, internal_address) = tcp().await;
+    let (mut host_end, guest_end) = tokio::io::duplex(1024);
+    let guest = tokio::spawn(guest::process_client(guest_end, VsockAddr::new(2, 1), Arc::new(HashMap::new())));
+    let request = HostRequest::Forward {
+        internal_address,
+        transport: Transport::Tcp,
+        source_address: "0.0.0.0:0".parse().unwrap(),
+        iface: None,
+    };
+    write_event(&mut host_end, &request).await.unwrap();
+    host_end.write_all(b"plain").await.unwrap();
+    let (mut service, _) = listener.accept().await.unwrap();
+    let mut buf = [0u8; 5];
+    service.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"plain");
+    service.write_all(b"answer").await.unwrap();
+    drop(service);
+    assert_eq!(read_to_end(&mut host_end).await, b"answer");
+    guest.await.unwrap().unwrap();
 }

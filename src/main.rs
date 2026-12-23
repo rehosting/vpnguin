@@ -20,6 +20,7 @@ use tokio::{
 
 mod guest;
 mod limits;
+mod relay;
 mod wan;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod host;
@@ -301,7 +302,23 @@ pub enum HostRequest {
         /// Owned interface to bridge.
         iface: String,
     },
+    /// Forward a TCP connection like `Forward`, but in frames, which can say that
+    /// only one direction has ended (see `relay.rs`). The guest answers with
+    /// [`FRAMED_ACK`] at once; the `wan_status` byte of an interface-routed
+    /// request follows it. A guest that does not know this request closes the
+    /// connection, and the host then uses `Forward`.
+    ForwardFramed {
+        /// Internal address.
+        internal_address: SocketAddr,
+        /// Source address (for spoofing).
+        source_address: SocketAddr,
+        /// Owned interface to route through, as in `Forward`.
+        iface: Option<String>,
+    },
 }
+
+/// The guest's answer to a `ForwardFramed` request that it knows.
+pub const FRAMED_ACK: u8 = 1;
 
 /// Transport.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Clone, Copy)]
@@ -520,6 +537,18 @@ mod tests {
         roundtrip(&HostRequest::RawL2 {
             iface: "wan0".into(),
         });
+    }
+
+    #[test]
+    fn forward_framed_is_a_new_request() {
+        // An older guest must fail to decode it, not take it for another one.
+        let bytes = bincode::serialize(&HostRequest::ForwardFramed {
+            internal_address: "192.0.2.1:80".parse().unwrap(),
+            source_address: "0.0.0.0:0".parse().unwrap(),
+            iface: None,
+        })
+        .unwrap();
+        assert_eq!(bytes[..4], 3u32.to_le_bytes());
     }
 
     #[test]
