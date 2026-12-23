@@ -6,12 +6,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::limits::AcceptErrors;
-use crate::wan::{L2Conn, RawConn, WanConn, WanStack};
+use crate::wan::{L2Conn, RawConn, WanStack};
 use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport, MAX_DATAGRAM};
 use anyhow::{anyhow, Context, Result};
 use tokio::{
     io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpSocket, TcpStream, UdpSocket},
+    net::{TcpSocket, UdpSocket},
     select,
 };
 use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
@@ -183,7 +183,7 @@ async fn proxy_raw_l3(
             if vsock_read.read_exact(&mut buf).await.is_err() {
                 break;
             }
-            if to_stack.send(buf).is_err() {
+            if to_stack.send(buf).await.is_err() {
                 break;
             }
         }
@@ -282,7 +282,7 @@ async fn proxy_raw_l2(
             if vsock_read.read_exact(&mut buf).await.is_err() {
                 break;
             }
-            if to_tap.send(buf).is_err() {
+            if to_tap.send(buf).await.is_err() {
                 break;
             }
         }
@@ -369,7 +369,7 @@ where
                             .write_u8(crate::wan_status::CONNECTED)
                             .await
                             .context("unable to write status byte")?;
-                        proxy_tcp_wan(vsock, peer_address, conn).await?;
+                        proxy_tcp(vsock, peer_address, conn).await?;
                     }
                     Err(e) => {
                         let code = match e {
@@ -434,65 +434,14 @@ where
     Ok(())
 }
 
-/// Proxy a vsock client over a WAN connection (smoltcp-backed), bridging bytes
-/// between the vsock stream and the WAN socket's channels.
-async fn proxy_tcp_wan<S>(vsock: S, peer_address: VsockAddr, conn: WanConn) -> Result<()>
+/// Proxy TCP, to a kernel socket or to one on an owned interface.
+async fn proxy_tcp<S, T>(vsock: S, peer_address: VsockAddr, stream: T) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-{
-    let WanConn {
-        to_wan,
-        mut from_wan,
-    } = conn;
-    let (mut vsock_read, mut vsock_write) = split(vsock);
-
-    let vsock_to_wan = async {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match vsock_read.read(&mut buffer).await {
-                Ok(0) => break, // EOF; dropping `to_wan` closes the WAN socket
-                Ok(n) => {
-                    if to_wan.send(buffer[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    };
-
-    let wan_to_vsock = async {
-        loop {
-            match from_wan.recv().await {
-                Some(data) => {
-                    if vsock_write.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-                None => {
-                    let _ = vsock_write.shutdown().await;
-                    break;
-                }
-            }
-        }
-    };
-
-    select! {
-        _ = vsock_to_wan => {},
-        _ = wan_to_vsock => {},
-    }
-
-    debug!(peer = peer_address.to_string(), "WAN proxy completed");
-    Ok(())
-}
-
-/// Proxy TCP.
-async fn proxy_tcp<S>(vsock: S, peer_address: VsockAddr, mut stream: TcpStream) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut vsock_read, mut vsock_write) = split(vsock);
-    let (mut stream_read, mut stream_write) = stream.split();
+    let (mut stream_read, mut stream_write) = split(stream);
 
     let vsock_to_stream = async {
         let mut buffer = [0u8; 8192];
