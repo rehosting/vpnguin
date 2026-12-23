@@ -249,3 +249,18 @@ async fn udp_impossible_length_is_only_a_lost_datagram() {
     drop(host_end);
     guest.await.expect("the guest half panicked").unwrap();
 }
+
+/// A client that has gone quiet gives its connection back, and is served again
+/// when it returns.
+#[tokio::test]
+async fn udp_idle_client_is_closed_and_can_return() {
+    let vpn = Vpn::start(&["--udp-idle-timeout", "1"]).await;
+    let (service, client) = (udp().await, udp().await);
+    let external = vpn.map("udp", service.local_addr().unwrap()).await;
+    for _ in 0..2 {
+        client.send_to(b"q", external).await.unwrap();
+        assert_eq!(recv(&service, LONG).await.expect("not served").0, b"q");
+        assert!(vpn.wait_open(1).await);
+        assert!(vpn.wait_open(0).await, "the idle client was never closed");
+    }
+}

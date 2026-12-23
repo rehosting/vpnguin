@@ -1,5 +1,6 @@
 //! Host implementation.
 use crate::{write_event, Host, HostRequest, Transport, MAX_DATAGRAM, PacketDirection::{GuestToHost, HostToGuest}};
+use crate::limits::{AcceptErrors, Idle};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -175,14 +176,16 @@ async fn execute_tcp_proxy(
     pcap_logger: PcapLogger,
 ) -> Result<()> {
     //let mut data_stats: HashMap<SocketAddr> = HashMap::new();
+    let mut errors = AcceptErrors::default();
     loop {
         let (stream, peer_address) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
-                error!("unable to accept external client: {e}");
+                errors.wait("external client", e).await;
                 continue;
             }
         };
+        errors.reset();
 
         let command = command.clone();
         let pcap_logger = pcap_logger.clone();
@@ -499,6 +502,7 @@ async fn forward_udp_client(
     pcap_logger: Arc<PcapLogger>,
 ) -> Result<()> {
     let external_address = socket.local_addr()?;
+    let idle_timeout = Duration::from_secs(command.udp_idle_timeout);
 
     // Create vsock bridge and split it
     let vsock = connect_to_socket(command.vhost_user_path, command.command_port,
@@ -529,8 +533,10 @@ async fn forward_udp_client(
         "forwarding udp datagrams"
     );
 
-    // Forward data both ways until either end goes away. The connection to the
-    // guest is closed with this function's return, which ends the guest's side.
+    // Forward data both ways until either end goes away, or neither has sent
+    // anything for a while: UDP has no other end. The connection to the guest is
+    // closed with this function's return, which ends the guest's side.
+    let idle = Idle::new();
     let to_client = forward_udp_to_client(
         socket,
         vsock_rx,
@@ -538,9 +544,11 @@ async fn forward_udp_client(
         pcap_logger.clone(),
         internal_address,
         source_address,
+        &idle,
     );
     let to_guest = async {
         while let Some(data) = queue.recv().await {
+            idle.touch();
             vsock_tx
                 .write_u16(data.len() as _)
                 .await
@@ -556,6 +564,10 @@ async fn forward_udp_client(
     tokio::select! {
         r = to_client => r,
         r = to_guest => r,
+        _ = idle.expired(idle_timeout) => {
+            debug!(client = client_address.to_string(), "closing idle udp client");
+            Ok(())
+        }
     }
 }
 
@@ -566,7 +578,8 @@ async fn forward_udp_to_client(
     client_address: SocketAddr,
     pcap_logger: Arc<PcapLogger>,
     internal_address: SocketAddr,
-    peer_address: SocketAddr
+    peer_address: SocketAddr,
+    idle: &Idle,
 ) -> Result<()> {
     let mut buffer = vec![0u8; MAX_DATAGRAM];
     loop {
@@ -578,6 +591,7 @@ async fn forward_udp_to_client(
             .read_exact(&mut buffer[..n])
             .await
             .context("unable to read datagram")?;
+        idle.touch();
         if let Err(e) = socket.send_to(&buffer[..n], &client_address).await {
             debug!(client = client_address.to_string(), size = n, "server datagram lost: {e}");
             continue;
@@ -604,14 +618,18 @@ mod tests {
         guest_end.write_u16(payload.len() as u16).await.unwrap();
         guest_end.write_all(payload).await.unwrap();
 
-        tokio::spawn(forward_udp_to_client(
-            proxy,
-            Box::new(host_end),
-            client_address,
-            Arc::new(PcapLogger::new(&None)),
-            internal_address,
-            client_address,
-        ));
+        tokio::spawn(async move {
+            forward_udp_to_client(
+                proxy,
+                Box::new(host_end),
+                client_address,
+                Arc::new(PcapLogger::new(&None)),
+                internal_address,
+                client_address,
+                &Idle::new(),
+            )
+            .await
+        });
 
         let mut buf = [0u8; 65535];
         let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.recv(&mut buf))

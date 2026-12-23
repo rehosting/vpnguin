@@ -19,6 +19,7 @@ use tokio::{
 };
 
 mod guest;
+mod limits;
 mod wan;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod host;
@@ -165,6 +166,11 @@ pub struct Host {
     /// Path to pcap file
     #[structopt(short = "l", long)]
     pcap_path: Option<PathBuf>,
+    /// Seconds without a datagram in either direction after which a UDP client
+    /// is closed, in both halves. 0 never closes one. A client that comes back
+    /// later is served again, but the service then sees a new source port.
+    #[structopt(long, default_value = "120")]
+    udp_idle_timeout: u64,
 }
 
 /// WAN reachability probe: drive `ForwardWan` requests through the guest's WAN
@@ -380,6 +386,7 @@ pub fn main() -> Result<()> {
     if conf.daemonize {
         Daemonize::new().start()?;
     }
+    limits::raise_descriptor_limit();
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use crate::limits::AcceptErrors;
 use crate::wan::{L2Conn, RawConn, WanConn, WanStack};
 use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport, MAX_DATAGRAM};
 use anyhow::{anyhow, Context, Result};
@@ -95,11 +96,16 @@ pub async fn execute(command: &Guest) -> Result<()> {
         tokio::spawn(async move { accept_raw_l2(raw_l2, ifaces).await });
     }
 
+    let mut errors = AcceptErrors::default();
     loop {
-        let (vsock, peer_address) = listener
-            .accept()
-            .await
-            .context("unable to accept vsock client")?;
+        let (vsock, peer_address) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                errors.wait("vsock client", e).await;
+                continue;
+            }
+        };
+        errors.reset();
         let ifaces = ifaces.clone();
         tokio::spawn(async move {
             if let Err(e) = process_client(vsock, peer_address, ifaces).await {
@@ -114,9 +120,11 @@ async fn accept_raw_l3(
     mut listener: VsockListener,
     ifaces: Arc<HashMap<String, Arc<WanStack>>>,
 ) {
+    let mut errors = AcceptErrors::default();
     loop {
         match listener.accept().await {
             Ok((vsock, peer)) => {
+                errors.reset();
                 let ifaces = ifaces.clone();
                 tokio::spawn(async move {
                     if let Err(e) = process_raw_l3_client(vsock, peer, ifaces).await {
@@ -124,10 +132,7 @@ async fn accept_raw_l3(
                     }
                 });
             }
-            Err(e) => {
-                error!("raw-L3 accept error: {e}");
-                break;
-            }
+            Err(e) => errors.wait("raw-L3 client", e).await,
         }
     }
 }
@@ -214,9 +219,11 @@ async fn accept_raw_l2(
     mut listener: VsockListener,
     ifaces: Arc<HashMap<String, Arc<WanStack>>>,
 ) {
+    let mut errors = AcceptErrors::default();
     loop {
         match listener.accept().await {
             Ok((vsock, peer)) => {
+                errors.reset();
                 let ifaces = ifaces.clone();
                 tokio::spawn(async move {
                     if let Err(e) = process_raw_l2_client(vsock, peer, ifaces).await {
@@ -224,10 +231,7 @@ async fn accept_raw_l2(
                     }
                 });
             }
-            Err(e) => {
-                error!("raw-L2 accept error: {e}");
-                break;
-            }
+            Err(e) => errors.wait("raw-L2 client", e).await,
         }
     }
 }
