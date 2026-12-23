@@ -85,6 +85,10 @@ pub mod wan_status {
 /// vsock read timeout.
 const VSOCK_READ_TIMEOUT_SECS: u64 = 60;
 
+/// Longest UDP datagram that is forwarded: all that the `u16` length in front of
+/// each one can say, which is more than UDP over IPv4 can carry.
+const MAX_DATAGRAM: usize = u16::MAX as usize;
+
 /// vsock VPN.
 #[derive(StructOpt)]
 #[structopt(rename_all = "snake_case")]

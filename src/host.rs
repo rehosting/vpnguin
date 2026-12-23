@@ -1,5 +1,5 @@
 //! Host implementation.
-use crate::{write_event, Host, HostRequest, Transport, PacketDirection::{GuestToHost, HostToGuest}};
+use crate::{write_event, Host, HostRequest, Transport, MAX_DATAGRAM, PacketDirection::{GuestToHost, HostToGuest}};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -428,7 +428,7 @@ async fn execute_udp_proxy(
     );
 
     let socket = Arc::new(socket);
-    let mut buffer = vec![0u8; 8192];
+    let mut buffer = vec![0u8; MAX_DATAGRAM];
     let mut clients: HashMap<SocketAddr, Sender<Vec<u8>>> = HashMap::new();
     let mut tasks: JoinSet<SocketAddr> = JoinSet::new();
     loop {
@@ -568,7 +568,7 @@ async fn forward_udp_to_client(
     internal_address: SocketAddr,
     peer_address: SocketAddr
 ) -> Result<()> {
-    let mut buffer = vec![0u8; 8192];
+    let mut buffer = vec![0u8; MAX_DATAGRAM];
     loop {
         let n = vsock_rx
             .read_u16()

@@ -209,3 +209,43 @@ async fn udp_client_recovers_from_a_lost_connection() {
         drop(connection);
     }
 }
+
+/// Long datagrams arrive whole, both ways, up to the longest there is.
+#[tokio::test]
+async fn udp_long_datagrams_arrive_whole() {
+    let (vpn, service, client) = (Vpn::start(&[]).await, udp().await, udp().await);
+    let external = vpn.map("udp", service.local_addr().unwrap()).await;
+    for size in [8192, 8193, 20000, 65507] {
+        let data: Vec<u8> = (0..size).map(|i| i as u8).collect();
+        client.send_to(&data, external).await.unwrap();
+        let (got, from) = recv(&service, LONG).await.unwrap();
+        assert!(got == data, "request of {size} arrived as {}", got.len());
+        service.send_to(&data, from).await.unwrap();
+        let (got, _) = recv(&client, LONG).await.unwrap();
+        assert!(got == data, "reply of {size} arrived as {}", got.len());
+    }
+}
+
+/// A length on the wire that is longer than any datagram must not panic either
+/// half, whatever sends it, and must not end the client.
+#[tokio::test]
+async fn udp_impossible_length_is_only_a_lost_datagram() {
+    use crate::{write_event, HostRequest, Transport};
+    let service = udp().await;
+    let (mut host_end, guest_end) = tokio::io::duplex(1 << 20);
+    let guest = tokio::spawn(guest::process_client(guest_end, VsockAddr::new(2, 1), Arc::new(HashMap::new())));
+    let request = HostRequest::Forward {
+        internal_address: service.local_addr().unwrap(),
+        transport: Transport::Udp,
+        source_address: "0.0.0.0:0".parse().unwrap(),
+        iface: None,
+    };
+    write_event(&mut host_end, &request).await.unwrap();
+    host_end.write_u16(65535).await.unwrap();
+    host_end.write_all(&vec![0u8; 65535]).await.unwrap();
+    host_end.write_u16(4).await.unwrap();
+    host_end.write_all(b"next").await.unwrap();
+    assert_eq!(recv(&service, LONG).await.expect("the client ended").0, b"next");
+    drop(host_end);
+    guest.await.expect("the guest half panicked").unwrap();
+}

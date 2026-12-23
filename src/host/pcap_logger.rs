@@ -241,7 +241,12 @@ impl PcapLogger {
             }
             Transport::Udp => {
                 let builder = builder.udp(src.port(), dest.port());
-                builder.write(&mut buf, payload).unwrap();
+                if let Err(e) = builder.write(&mut buf, payload) {
+                    // Longer than fits an IPv4 packet: only a guest that is not
+                    // ours sends that.
+                    error!("unable to log a datagram of {} bytes: {e}", payload.len());
+                    return;
+                }
             }
         }
 

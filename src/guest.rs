@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::wan::{L2Conn, RawConn, WanConn, WanStack};
-use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport};
+use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport, MAX_DATAGRAM};
 use anyhow::{anyhow, Context, Result};
 use tokio::{
     io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -565,7 +565,8 @@ where
 
     // Ends when the host closes the client's connection.
     let to_service = async {
-        let mut buffer = vec![0u8; 8192];
+        // As long as the length field can say, so no length is out of range.
+        let mut buffer = vec![0u8; MAX_DATAGRAM];
         loop {
             let n = match vsock_read.read_u16().await {
                 Ok(n) => n as usize,
@@ -583,7 +584,7 @@ where
     };
 
     let to_client = async {
-        let mut buffer = vec![0u8; 8192];
+        let mut buffer = vec![0u8; MAX_DATAGRAM];
         loop {
             let n = match socket.recv(&mut buffer).await {
                 Ok(n) => n,
