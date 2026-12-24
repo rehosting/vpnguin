@@ -38,6 +38,8 @@ path). Each owned interface offers three datapaths, on distinct vsock ports:
    originates a TCP connection on that interface. The agent returns a status byte
    (`open` / `filtered` / `refused`) reflecting how the firewall treated it, then
    bridges the stream. Routed per-service via the interface matrix (below).
+   `ForwardFramed` is the same in frames that can carry a one-sided close; see
+   `src/relay.rs`.
 2. **Raw L3** (control port + 1) — `RawL3{iface, proto}` then a length-delimited
    stream of whole IP packets (smoltcp `socket-raw`). Lets the host drive any IP
    protocol (ICMP, ESP, GRE, AH, …) through the firewall; smoltcp handles
@@ -89,5 +91,6 @@ turns into `--own-iface` flags. With no `interfaces` declared, nothing changes.
   (`TeeDevice`) + frame injector; brings the link up and assigns the guest IP.
 - `src/guest.rs` — builds the `HashMap<name, WanStack>`; binds the control / raw
   L3 / raw L2 vsock ports and bridges each to its stack.
-- `src/main.rs` — CLI + the `Forward{…, iface}` / `RawL3` / `RawL2` protocol.
+- `src/relay.rs` — joins a TCP connection to its vsock stream, in both halves.
+- `src/main.rs` — CLI + the `Forward{…, iface}` / `ForwardFramed` / `RawL3` / `RawL2` protocol.
 - `src/wan_probe.rs`, `src/wan_raw.rs`, `src/wan_l2.rs` — host-side drivers.

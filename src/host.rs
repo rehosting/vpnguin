@@ -1,26 +1,34 @@
 //! Host implementation.
-use crate::{write_event, Host, HostRequest, Transport, PacketDirection::{GuestToHost, HostToGuest}};
+use crate::{write_event, Host, HostRequest, Transport, FRAMED_ACK, MAX_DATAGRAM, PacketDirection::{GuestToHost, HostToGuest}};
+use crate::limits::{AcceptErrors, Idle};
+use crate::relay::{relay, Observer, Role, Settings, Stream, To, HALF_CLOSED_IDLE};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::{
-    collections::{
-        hash_map::Entry::{Occupied, Vacant},
-        HashMap,
-    },
+    collections::HashMap,
     net::SocketAddr,
-    sync::Arc,
+    sync::{atomic::{AtomicUsize, Ordering}, Arc},
     path::PathBuf,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, UdpSocket, UnixStream},
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::mpsc::{channel, error::TrySendError, Receiver, Sender},
+    sync::Mutex,
+    task::JoinSet,
+    time::{sleep, Duration},
 };
 use tokio_vsock::{VsockAddr, VsockStream};
-use tokio::fs::OpenOptions;
+use tokio::fs::{File, OpenOptions};
 
 mod pcap_logger;
 use pcap_logger::PcapLogger;
+
+/// Datagrams held for one UDP client while the guest is slow to take them. More
+/// than that are lost, like on any full link.
+const UDP_QUEUE: usize = 256;
+/// Pause after a failed UDP receive, so that an error that stays cannot spin.
+const UDP_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 pub(crate) trait IntoSplit {
     fn socksplit(self: Box<Self>) -> (Box<dyn AsyncRead + Unpin + Send>, Box<dyn AsyncWrite + Unpin + Send>);
@@ -170,14 +178,16 @@ async fn execute_tcp_proxy(
     pcap_logger: PcapLogger,
 ) -> Result<()> {
     //let mut data_stats: HashMap<SocketAddr> = HashMap::new();
+    let mut errors = AcceptErrors::default();
     loop {
         let (stream, peer_address) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
-                error!("unable to accept external client: {e}");
+                errors.wait("external client", e).await;
                 continue;
             }
         };
+        errors.reset();
 
         let command = command.clone();
         let pcap_logger = pcap_logger.clone();
@@ -231,11 +241,91 @@ pub(crate) async fn connect_to_socket(
     }
 }
 
+/// Open a connection to the guest and ask it to forward TCP.
+async fn request_tcp(
+    command: &Host,
+    internal_address: SocketAddr,
+    source_address: SocketAddr,
+    iface: &Option<String>,
+) -> Result<(Box<dyn AsyncReadWrite + Unpin>, Stream)> {
+    debug!(
+        internal = internal_address.to_string(),
+        source = source_address.to_string(),
+        "issuing forwarding request"
+    );
+    let connect = || {
+        connect_to_socket(command.vhost_user_path.clone(), command.command_port, command.context_id)
+    };
+
+    let mut vsock = connect().await?;
+    let request = HostRequest::ForwardFramed {
+        internal_address,
+        source_address,
+        iface: iface.clone(),
+    };
+    write_event(&mut vsock, &request).await?;
+    match vsock.read_u8().await {
+        Ok(FRAMED_ACK) => return Ok((vsock, Stream::Framed)),
+        Ok(other) => return Err(anyhow!("unexpected answer {other} to a framed request")),
+        Err(e) => debug!("the guest does not know framed requests ({e}), using a plain one"),
+    }
+
+    let mut vsock = connect().await?;
+    let request = HostRequest::Forward {
+        internal_address,
+        transport: Transport::Tcp,
+        source_address,
+        iface: iface.clone(),
+    };
+    write_event(&mut vsock, &request).await?;
+    Ok((vsock, Stream::Raw))
+}
+
+/// The logs of one TCP connection.
+struct ConnectionLog {
+    /// Both directions write here, one piece at a time.
+    files: Mutex<LogFiles>,
+    bytes_to_guest: AtomicUsize,
+    bytes_from_guest: AtomicUsize,
+    pcap: PcapLogger,
+    client: SocketAddr,
+    internal: SocketAddr,
+}
+
+struct LogFiles {
+    bidirectional: Option<File>,
+    response: Option<File>,
+}
+
+impl Observer for ConnectionLog {
+    async fn arrived(&self, to: To, data: &[u8]) -> Result<()> {
+        let mut files = self.files.lock().await;
+        if let Some(file) = &mut files.bidirectional {
+            let mark = if to == To::Tcp { b"<<<" } else { b">>>" };
+            file.write_all(mark).await?;
+            file.write_all(data).await?;
+        }
+        if let (To::Tcp, Some(file)) = (to, &mut files.response) {
+            file.write_all(data).await?;
+        }
+        Ok(())
+    }
+
+    async fn passed_on(&self, to: To, data: &[u8]) {
+        let (count, from, to_address, direction) = match to {
+            To::Tcp => (&self.bytes_from_guest, self.internal, self.client, GuestToHost),
+            To::Vsock => (&self.bytes_to_guest, self.client, self.internal, HostToGuest),
+        };
+        count.fetch_add(data.len(), Ordering::Relaxed);
+        self.pcap.log_packet(data, Transport::Tcp, from, to_address, None, direction).await;
+    }
+}
+
 /// Process a TCP client.
 async fn process_tcp_client(
     command: Host,
     internal_address: SocketAddr,
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer_address: SocketAddr,
     source_address: SocketAddr,
     iface: Option<String>,
@@ -257,23 +347,7 @@ async fn process_tcp_client(
         "creating vsock bridge"
     );
 
-    let mut vsock = connect_to_socket(command.vhost_user_path, command.command_port,
-                                      command.context_id).await?;
-
-    // Forward data to the guest
-    debug!(
-        peer = peer_address.to_string(),
-        internal = internal_address.to_string(),
-        source = source_address.to_string(),
-        "issuing forwarding request"
-    );
-    let e = HostRequest::Forward {
-        internal_address,
-        transport: Transport::Tcp,
-        source_address,
-        iface: iface.clone(),
-    };
-    write_event(&mut vsock, &e).await?;
+    let (mut vsock, stream_kind) = request_tcp(&command, internal_address, source_address, &iface).await?;
 
     // On the interface-routed path the guest sends a `wan_status` byte before any
     // payload. Consume it; only a CONNECTED verdict has a stream to bridge.
@@ -297,13 +371,8 @@ async fn process_tcp_client(
         }
     }
 
-    // Initialize counters for byte tracking
-    let mut bytes_to_guest = 0;
-    let mut bytes_from_guest = 0;
-
-
     // Create file for logging raw data
-    let mut log_file_bidirectional = if let Some(outdir) = &command.outdir {
+    let bidirectional = if let Some(outdir) = &command.outdir {
         let log_path = outdir.join(format!("vpn_data_{}", internal_address.to_string().replace(":", "_")));
         Some(
             OpenOptions::new()
@@ -317,7 +386,7 @@ async fn process_tcp_client(
         None
     };
 
-    let mut log_file = if let Some(outdir) = &command.outdir {
+    let response = if let Some(outdir) = &command.outdir {
         let log_path = outdir.join(format!("vpn_response_{}", internal_address.to_string().replace(":", "_")));
         Some(
             OpenOptions::new()
@@ -331,57 +400,26 @@ async fn process_tcp_client(
         None
     };
 
-    // Forward data with logging
-    let mut buf_to_client = vec![0; 4096];
-    let mut buf_to_guest = vec![0; 4096];
-
     // Create a chimera address for logging in case we are spoofing IP
     let log_client_addr = SocketAddr::new( source_address.ip(), peer_address.port());
     pcap_logger.init_tcp_stream(log_client_addr, internal_address).await;
 
-    loop {
-        tokio::select! {
-            // Data from vsock to stream (guest to client)
-            bytes_read = vsock.read(&mut buf_to_client) => {
-                let bytes_read = bytes_read.context("failed to read from vsock")?;
-                if bytes_read == 0 { break; }
-
-                // Log data being sent to the client
-                if let Some(log_file_bidirectional) = &mut log_file_bidirectional {
-                    log_file_bidirectional.write_all(b"<<<").await?;
-                    log_file_bidirectional.write_all(&buf_to_client[..bytes_read]).await?;
-                }
-
-                if let Some(log_file) = &mut log_file {
-                    log_file.write_all(&buf_to_client[..bytes_read]).await?;
-                }
-
-
-                // Forward to client
-                stream.write_all(&buf_to_client[..bytes_read]).await.context("failed to write to stream")?;
-                bytes_from_guest += bytes_read; // Update bytes from guest
-                pcap_logger.log_packet(&buf_to_client[..bytes_read], Transport::Tcp, internal_address, log_client_addr, None, GuestToHost).await;
-            }
-
-            // Data from stream to vsock (client to guest)
-            bytes_read = stream.read(&mut buf_to_guest) => {
-                let bytes_read = bytes_read.context("failed to read from stream")?;
-                if bytes_read == 0 { break; }
-
-                // Log data being sent to the guest
-                if let Some(log_file_bidirectional) = &mut log_file_bidirectional {
-                    log_file_bidirectional.write_all(b">>>").await?;
-                    log_file_bidirectional.write_all(&buf_to_guest[..bytes_read]).await?;
-                }
-
-
-                // Forward to guest
-                vsock.write_all(&buf_to_guest[..bytes_read]).await.context("failed to write to vsock")?;
-                bytes_to_guest += bytes_read; // Update bytes to guest
-                pcap_logger.log_packet(&buf_to_guest[..bytes_read], Transport::Tcp, log_client_addr, internal_address, None, HostToGuest).await;
-            }
-        }
-    }
+    // Forward data with logging
+    let log = ConnectionLog {
+        files: Mutex::new(LogFiles { bidirectional, response }),
+        bytes_to_guest: AtomicUsize::new(0),
+        bytes_from_guest: AtomicUsize::new(0),
+        pcap: pcap_logger.clone(),
+        client: log_client_addr,
+        internal: internal_address,
+    };
+    let settings = Settings {
+        stream: stream_kind,
+        role: Role::Host,
+        half_closed_idle: HALF_CLOSED_IDLE,
+        chunk: 4096,
+    };
+    let result = relay(stream.into_split(), vsock.socksplit(), &settings, &log).await;
 
     pcap_logger.close_tcp_stream(log_client_addr, internal_address).await;
 
@@ -394,9 +432,13 @@ async fn process_tcp_client(
             .open(outfile_path)
             .await
             .context("unable to open output file")?;
-        outfile.write_all(format!("{},{}\n", bytes_to_guest, bytes_from_guest).as_bytes()).await?;
+        outfile.write_all(format!(
+            "{},{}\n",
+            log.bytes_to_guest.load(Ordering::Relaxed),
+            log.bytes_from_guest.load(Ordering::Relaxed)
+        ).as_bytes()).await?;
     }
-    Ok(())
+    result
 }
 
 /// Execute a UDP proxy.
@@ -423,40 +465,63 @@ async fn execute_udp_proxy(
     );
 
     let socket = Arc::new(socket);
-    let mut buffer = [0u8; 8192];
+    let mut buffer = vec![0u8; MAX_DATAGRAM];
     let mut clients: HashMap<SocketAddr, Sender<Vec<u8>>> = HashMap::new();
+    let mut tasks: JoinSet<SocketAddr> = JoinSet::new();
     loop {
-        // Wait for a datagram
-        let (n, client_address) = socket
-            .recv_from(&mut buffer)
-            .await
-            .context("unable to receive client datagram")?;
-        let q = match clients.entry(client_address) {
-            Occupied(e) => e.get().clone(),
-            Vacant(e) => {
-                let command = command.clone();
-                let socket = socket.clone();
-                let (q_tx, q_rx) = channel(16);
-                let pcap_logger = pcap_logger.clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        forward_udp_client(command, socket, client_address, internal_address, source_address, q_rx, Arc::new(pcap_logger))
-                            .await
-                    {
-                        error!(
-                            client = client_address.to_string(),
-                            "unable to forward udp client: {e}"
-                        );
+        let (n, client_address) = tokio::select! {
+            // Wait for a datagram
+            datagram = socket.recv_from(&mut buffer) => match datagram {
+                Ok(x) => x,
+                Err(e) => {
+                    error!("unable to receive client datagram: {e}");
+                    sleep(UDP_ERROR_PAUSE).await;
+                    continue;
+                }
+            },
+            // Forget a client whose task has ended. Its address may already belong
+            // to a newer task, whose queue is open.
+            Some(ended) = tasks.join_next() => {
+                if let Ok(client_address) = ended {
+                    if clients.get(&client_address).is_some_and(|q| q.is_closed()) {
+                        clients.remove(&client_address);
                     }
-                });
-                e.insert(q_tx).clone()
+                }
+                continue;
             }
         };
 
-        // Forward to the dedicated client task
-        if let Err(e) = q.send(buffer[..n].to_vec()).await {
-            error!("unable to forward client datagram to task: {e}");
+        // Forward to the dedicated client task, starting one if there is none.
+        // Never wait for it: one stuck client must not hold up the others.
+        let mut data = buffer[..n].to_vec();
+        if let Some(q) = clients.get(&client_address) {
+            data = match q.try_send(data) {
+                Ok(()) => continue,
+                Err(TrySendError::Full(_)) => {
+                    debug!(client = client_address.to_string(), "client datagram lost: queue full");
+                    continue;
+                }
+                Err(TrySendError::Closed(data)) => data,
+            };
         }
+        let (q_tx, q_rx) = channel(UDP_QUEUE);
+        let _ = q_tx.try_send(data); // new and empty, so there is room
+        clients.insert(client_address, q_tx);
+        let command = command.clone();
+        let socket = socket.clone();
+        let pcap_logger = Arc::new(pcap_logger.clone());
+        tasks.spawn(async move {
+            if let Err(e) =
+                forward_udp_client(command, socket, client_address, internal_address, source_address, q_rx, pcap_logger)
+                    .await
+            {
+                error!(
+                    client = client_address.to_string(),
+                    "unable to forward udp client: {e:#}"
+                );
+            }
+            client_address
+        });
     }
 }
 
@@ -471,6 +536,7 @@ async fn forward_udp_client(
     pcap_logger: Arc<PcapLogger>,
 ) -> Result<()> {
     let external_address = socket.local_addr()?;
+    let idle_timeout = Duration::from_secs(command.udp_idle_timeout);
 
     // Create vsock bridge and split it
     let vsock = connect_to_socket(command.vhost_user_path, command.command_port,
@@ -501,25 +567,42 @@ async fn forward_udp_client(
         "forwarding udp datagrams"
     );
 
-    // Forward data
-    let pcap_logger_to_client = pcap_logger.clone();
-    tokio::spawn(async move {
-        if let Err(e) = forward_udp_to_client(socket, vsock_rx, client_address, pcap_logger_to_client, internal_address, source_address).await {
-            error!("unable to forward udp to client: {e}");
+    // Forward data both ways until either end goes away, or neither has sent
+    // anything for a while: UDP has no other end. The connection to the guest is
+    // closed with this function's return, which ends the guest's side.
+    let idle = Idle::new();
+    let to_client = forward_udp_to_client(
+        socket,
+        vsock_rx,
+        client_address,
+        pcap_logger.clone(),
+        internal_address,
+        source_address,
+        &idle,
+    );
+    let to_guest = async {
+        while let Some(data) = queue.recv().await {
+            idle.touch();
+            vsock_tx
+                .write_u16(data.len() as _)
+                .await
+                .context("unable to write datagram size")?;
+            vsock_tx
+                .write_all(&data)
+                .await
+                .context("unable to write datagram")?;
+            pcap_logger.log_packet(&data, Transport::Udp, source_address, internal_address, None, HostToGuest).await;
         }
-    });
-    while let Some(data) = queue.recv().await {
-        vsock_tx
-            .write_u16(data.len() as _)
-            .await
-            .context("unable to write datagram size")?;
-        vsock_tx
-            .write_all(&data)
-            .await
-            .context("unable to write datagram")?;
-        pcap_logger.log_packet(&data, Transport::Udp, source_address, internal_address, None, HostToGuest).await;
+        Ok(())
+    };
+    tokio::select! {
+        r = to_client => r,
+        r = to_guest => r,
+        _ = idle.expired(idle_timeout) => {
+            debug!(client = client_address.to_string(), "closing idle udp client");
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// Forward UDP to client.
@@ -529,22 +612,24 @@ async fn forward_udp_to_client(
     client_address: SocketAddr,
     pcap_logger: Arc<PcapLogger>,
     internal_address: SocketAddr,
-    peer_address: SocketAddr
+    peer_address: SocketAddr,
+    idle: &Idle,
 ) -> Result<()> {
-    let mut buffer = [0u8; 8192];
+    let mut buffer = vec![0u8; MAX_DATAGRAM];
     loop {
         let n = vsock_rx
             .read_u16()
             .await
-            .context("unable to read datagram size")? as _;
+            .context("the guest closed the connection")? as _;
         vsock_rx
             .read_exact(&mut buffer[..n])
             .await
             .context("unable to read datagram")?;
-        socket
-            .send_to(&buffer[..n], &client_address)
-            .await
-            .context("unable to send datagram")?;
+        idle.touch();
+        if let Err(e) = socket.send_to(&buffer[..n], &client_address).await {
+            debug!(client = client_address.to_string(), size = n, "server datagram lost: {e}");
+            continue;
+        }
         pcap_logger.log_packet(&buffer[..n], Transport::Udp, internal_address, peer_address, None, GuestToHost).await;
     }
 }
@@ -567,14 +652,18 @@ mod tests {
         guest_end.write_u16(payload.len() as u16).await.unwrap();
         guest_end.write_all(payload).await.unwrap();
 
-        tokio::spawn(forward_udp_to_client(
-            proxy,
-            Box::new(host_end),
-            client_address,
-            Arc::new(PcapLogger::new(&None)),
-            internal_address,
-            client_address,
-        ));
+        tokio::spawn(async move {
+            forward_udp_to_client(
+                proxy,
+                Box::new(host_end),
+                client_address,
+                Arc::new(PcapLogger::new(&None)),
+                internal_address,
+                client_address,
+                &Idle::new(),
+            )
+            .await
+        });
 
         let mut buf = [0u8; 65535];
         let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.recv(&mut buf))

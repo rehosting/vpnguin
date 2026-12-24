@@ -19,6 +19,8 @@ use tokio::{
 };
 
 mod guest;
+mod limits;
+mod relay;
 mod wan;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod host;
@@ -28,6 +30,9 @@ mod wan_probe;
 mod wan_raw;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod wan_l2;
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod e2e_tests;
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod host {
@@ -81,6 +86,10 @@ pub mod wan_status {
 
 /// vsock read timeout.
 const VSOCK_READ_TIMEOUT_SECS: u64 = 60;
+
+/// Longest UDP datagram that is forwarded: all that the `u16` length in front of
+/// each one can say, which is more than UDP over IPv4 can carry.
+const MAX_DATAGRAM: usize = u16::MAX as usize;
 
 /// vsock VPN.
 #[derive(StructOpt)]
@@ -158,6 +167,11 @@ pub struct Host {
     /// Path to pcap file
     #[structopt(short = "l", long)]
     pcap_path: Option<PathBuf>,
+    /// Seconds without a datagram in either direction after which a UDP client
+    /// is closed, in both halves. 0 never closes one. A client that comes back
+    /// later is served again, but the service then sees a new source port.
+    #[structopt(long, default_value = "120")]
+    udp_idle_timeout: u64,
 }
 
 /// WAN reachability probe: drive `ForwardWan` requests through the guest's WAN
@@ -288,7 +302,23 @@ pub enum HostRequest {
         /// Owned interface to bridge.
         iface: String,
     },
+    /// Forward a TCP connection like `Forward`, but in frames, which can say that
+    /// only one direction has ended (see `relay.rs`). The guest answers with
+    /// [`FRAMED_ACK`] at once; the `wan_status` byte of an interface-routed
+    /// request follows it. A guest that does not know this request closes the
+    /// connection, and the host then uses `Forward`.
+    ForwardFramed {
+        /// Internal address.
+        internal_address: SocketAddr,
+        /// Source address (for spoofing).
+        source_address: SocketAddr,
+        /// Owned interface to route through, as in `Forward`.
+        iface: Option<String>,
+    },
 }
+
+/// The guest's answer to a `ForwardFramed` request that it knows.
+pub const FRAMED_ACK: u8 = 1;
 
 /// Transport.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Clone, Copy)]
@@ -373,6 +403,7 @@ pub fn main() -> Result<()> {
     if conf.daemonize {
         Daemonize::new().start()?;
     }
+    limits::raise_descriptor_limit();
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -506,6 +537,18 @@ mod tests {
         roundtrip(&HostRequest::RawL2 {
             iface: "wan0".into(),
         });
+    }
+
+    #[test]
+    fn forward_framed_is_a_new_request() {
+        // An older guest must fail to decode it, not take it for another one.
+        let bytes = bincode::serialize(&HostRequest::ForwardFramed {
+            internal_address: "192.0.2.1:80".parse().unwrap(),
+            source_address: "0.0.0.0:0".parse().unwrap(),
+            iface: None,
+        })
+        .unwrap();
+        assert_eq!(bytes[..4], 3u32.to_le_bytes());
     }
 
     #[test]

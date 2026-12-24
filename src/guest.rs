@@ -1,21 +1,27 @@
 //! Guest implementation.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use crate::wan::{L2Conn, RawConn, WanConn, WanStack};
-use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport};
+use crate::limits::AcceptErrors;
+use crate::relay::{relay, Role, Settings, Stream, HALF_CLOSED_IDLE};
+use crate::wan::{L2Conn, RawConn, WanStack};
+use crate::{parse_iface_spec, read_event, Guest, HostRequest, Transport, FRAMED_ACK, MAX_DATAGRAM};
 use anyhow::{anyhow, Context, Result};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream, UdpSocket},
+    io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpSocket, UdpSocket},
     select,
 };
 use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
 
-use tokio::time::{timeout, Duration};
+use tokio::time::{sleep, timeout, Duration};
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause after a failed UDP receive, so that an error that stays cannot spin.
+const UDP_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// Execute the guest endpoint.
 pub async fn execute(command: &Guest) -> Result<()> {
@@ -92,11 +98,16 @@ pub async fn execute(command: &Guest) -> Result<()> {
         tokio::spawn(async move { accept_raw_l2(raw_l2, ifaces).await });
     }
 
+    let mut errors = AcceptErrors::default();
     loop {
-        let (vsock, peer_address) = listener
-            .accept()
-            .await
-            .context("unable to accept vsock client")?;
+        let (vsock, peer_address) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                errors.wait("vsock client", e).await;
+                continue;
+            }
+        };
+        errors.reset();
         let ifaces = ifaces.clone();
         tokio::spawn(async move {
             if let Err(e) = process_client(vsock, peer_address, ifaces).await {
@@ -111,9 +122,11 @@ async fn accept_raw_l3(
     mut listener: VsockListener,
     ifaces: Arc<HashMap<String, Arc<WanStack>>>,
 ) {
+    let mut errors = AcceptErrors::default();
     loop {
         match listener.accept().await {
             Ok((vsock, peer)) => {
+                errors.reset();
                 let ifaces = ifaces.clone();
                 tokio::spawn(async move {
                     if let Err(e) = process_raw_l3_client(vsock, peer, ifaces).await {
@@ -121,10 +134,7 @@ async fn accept_raw_l3(
                     }
                 });
             }
-            Err(e) => {
-                error!("raw-L3 accept error: {e}");
-                break;
-            }
+            Err(e) => errors.wait("raw-L3 client", e).await,
         }
     }
 }
@@ -175,7 +185,7 @@ async fn proxy_raw_l3(
             if vsock_read.read_exact(&mut buf).await.is_err() {
                 break;
             }
-            if to_stack.send(buf).is_err() {
+            if to_stack.send(buf).await.is_err() {
                 break;
             }
         }
@@ -211,9 +221,11 @@ async fn accept_raw_l2(
     mut listener: VsockListener,
     ifaces: Arc<HashMap<String, Arc<WanStack>>>,
 ) {
+    let mut errors = AcceptErrors::default();
     loop {
         match listener.accept().await {
             Ok((vsock, peer)) => {
+                errors.reset();
                 let ifaces = ifaces.clone();
                 tokio::spawn(async move {
                     if let Err(e) = process_raw_l2_client(vsock, peer, ifaces).await {
@@ -221,10 +233,7 @@ async fn accept_raw_l2(
                     }
                 });
             }
-            Err(e) => {
-                error!("raw-L2 accept error: {e}");
-                break;
-            }
+            Err(e) => errors.wait("raw-L2 client", e).await,
         }
     }
 }
@@ -275,7 +284,7 @@ async fn proxy_raw_l2(
             if vsock_read.read_exact(&mut buf).await.is_err() {
                 break;
             }
-            if to_tap.send(buf).is_err() {
+            if to_tap.send(buf).await.is_err() {
                 break;
             }
         }
@@ -307,11 +316,16 @@ async fn proxy_raw_l2(
 }
 
 /// Process a vsock client.
-async fn process_client(
-    mut vsock: VsockStream,
+///
+/// Generic over the stream so that the tests can drive it without a vsock.
+pub(crate) async fn process_client<S>(
+    mut vsock: S,
     peer_address: VsockAddr,
     ifaces: Arc<HashMap<String, Arc<WanStack>>>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     info!(peer = peer_address.to_string(), "processing client");
 
     // Process the init event
@@ -322,14 +336,18 @@ async fn process_client(
         Some(req) => req,
         None => return Err(anyhow!("unable to read init event (no event received)")),
     };
-    let HostRequest::Forward {
-        mut internal_address,
-        transport,
-        source_address,
-        iface,
-    } = req
-    else {
-        return Err(anyhow!("control port expects a Forward request"));
+    let (mut internal_address, transport, source_address, iface, stream_kind) = match req {
+        HostRequest::Forward { internal_address, transport, source_address, iface } => {
+            (internal_address, transport, source_address, iface, Stream::Raw)
+        }
+        HostRequest::ForwardFramed { internal_address, source_address, iface } => {
+            vsock
+                .write_u8(FRAMED_ACK)
+                .await
+                .context("unable to acknowledge a framed request")?;
+            (internal_address, Transport::Tcp, source_address, iface, Stream::Framed)
+        }
+        _ => return Err(anyhow!("control port expects a Forward request")),
     };
 
     // Interface-routed forward: ingress on a tap-backed stack so the firmware's
@@ -357,7 +375,7 @@ async fn process_client(
                             .write_u8(crate::wan_status::CONNECTED)
                             .await
                             .context("unable to write status byte")?;
-                        proxy_tcp_wan(vsock, peer_address, conn).await?;
+                        proxy_tcp(vsock, peer_address, conn, stream_kind).await?;
                     }
                     Err(e) => {
                         let code = match e {
@@ -396,7 +414,7 @@ async fn process_client(
             match timeout(CONNECTION_TIMEOUT, socket.connect(internal_address)).await {
                 Ok(Ok(stream)) => {
                     info!("Successfully connected to {}", internal_address);
-                    proxy_tcp(vsock, peer_address, stream).await?;
+                    proxy_tcp(vsock, peer_address, stream, stream_kind).await?;
                 }
                 Ok(Err(e)) => {
                     warn!("Failed to connect to {}: {}", internal_address, e);
@@ -422,167 +440,120 @@ async fn process_client(
     Ok(())
 }
 
-/// Proxy a vsock client over a WAN connection (smoltcp-backed), bridging bytes
-/// between the vsock stream and the WAN socket's channels.
-async fn proxy_tcp_wan(
-    mut vsock: VsockStream,
-    peer_address: VsockAddr,
-    conn: WanConn,
-) -> Result<()> {
-    let WanConn {
-        to_wan,
-        mut from_wan,
-    } = conn;
-    let (mut vsock_read, mut vsock_write) = vsock.split();
-
-    let vsock_to_wan = async {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match vsock_read.read(&mut buffer).await {
-                Ok(0) => break, // EOF; dropping `to_wan` closes the WAN socket
-                Ok(n) => {
-                    if to_wan.send(buffer[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
+/// Proxy TCP, to a kernel socket or to one on an owned interface.
+async fn proxy_tcp<S, T>(vsock: S, peer_address: VsockAddr, tcp: T, stream: Stream) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let settings = Settings {
+        stream,
+        role: Role::Guest,
+        half_closed_idle: HALF_CLOSED_IDLE,
+        // A full frame with its length is 8192 bytes, a divisor of the device's
+        // buffer. vhost-device-vsock 0.2.0 damages data that wraps around the end
+        // of that buffer, which it holds for a slow client.
+        chunk: match stream {
+            Stream::Raw => 8192,
+            Stream::Framed => 8192 - 2,
+        },
     };
-
-    let wan_to_vsock = async {
-        loop {
-            match from_wan.recv().await {
-                Some(data) => {
-                    if vsock_write.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-                None => {
-                    let _ = vsock_write.shutdown().await;
-                    break;
-                }
-            }
-        }
-    };
-
-    select! {
-        _ = vsock_to_wan => {},
-        _ = wan_to_vsock => {},
-    }
-
-    debug!(peer = peer_address.to_string(), "WAN proxy completed");
-    Ok(())
-}
-
-/// Proxy TCP.
-async fn proxy_tcp(
-    mut vsock: VsockStream,
-    peer_address: VsockAddr,
-    mut stream: TcpStream,
-) -> Result<()> {
-    let (mut vsock_read, mut vsock_write) = vsock.split();
-    let (mut stream_read, mut stream_write) = stream.split();
-
-    let vsock_to_stream = async {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match vsock_read.read(&mut buffer).await {
-                Ok(0) => break, // EOF
-                Ok(n) => {
-                    if stream_write.write_all(&buffer[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        stream_write.shutdown().await
-    };
-
-    let stream_to_vsock = async {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match stream_read.read(&mut buffer).await {
-                Ok(0) => {
-                    debug!("TCP stream closed, shutting down vsock");
-                    break; // EOF - TCP stream closed
-                }
-                Ok(n) => {
-                    if vsock_write.write_all(&buffer[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    debug!("Error reading from TCP stream: {:?}", e);
-                    break;
-                }
-            }
-        }
-        vsock_write.shutdown().await
-    };
-
-    select! {
-        _ = vsock_to_stream => {},
-        _ = stream_to_vsock => {},
-    }
-
+    relay(split(tcp), split(vsock), &settings, &()).await?;
     debug!(peer = peer_address.to_string(), "Proxy operation completed");
     Ok(())
 }
 
-/// Proxy UDP.
-async fn proxy_udp(
-    mut vsock: VsockStream,
+/// Receive one datagram of any length.
+///
+/// Its length is not known before, and a buffer for the longest one in each
+/// client's task is a lot for a small guest. So all tasks of a thread share one.
+async fn receive(socket: &UdpSocket) -> std::io::Result<Vec<u8>> {
+    thread_local! {
+        static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_DATAGRAM]);
+    }
+    loop {
+        socket.readable().await?;
+        let received: std::io::Result<Vec<u8>> = BUFFER.with(|buffer| {
+            let mut buffer = buffer.borrow_mut();
+            let n = socket.try_recv(&mut buffer)?;
+            Ok(buffer[..n].to_vec())
+        });
+        match received {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            received => return received,
+        }
+    }
+}
+
+/// Proxy UDP: one client's datagrams, each as `u16 length || payload` on the
+/// vsock.
+///
+/// The two directions run independently, because a service may answer a datagram
+/// with none, one or many of its own. A datagram the socket refuses is a lost
+/// datagram, as anywhere else in UDP, and does not end the client.
+async fn proxy_udp<S>(
+    vsock: S,
     peer_address: VsockAddr,
     internal_address: SocketAddr,
     source_address: SocketAddr,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     debug!(
         peer = peer_address.to_string(),
         internal = internal_address.to_string(),
         "forwarding udp datagrams"
     );
 
-    let mut buffer = [0u8; 8192];
     let socket = UdpSocket::bind(source_address)
         .await
         .context("unable to bind udp socket")?;
+    let (mut vsock_read, mut vsock_write) = split(vsock);
 
-    loop {
-        debug!("reading client datagram");
-        let n = vsock
-            .read_u16()
-            .await
-            .context("unable to read client datagram size")? as _;
-        vsock
-            .read_exact(&mut buffer[..n])
-            .await
-            .context("unable to read client datagram")?;
-        debug!(
-            peer = peer_address.to_string(),
-            internal = internal_address.to_string(),
-            size = n,
-            "forwarding udp datagram"
-        );
-        socket
-            .send_to(&buffer[..n], &internal_address)
-            .await
-            .context("unable to write client datagram")?;
-        debug!("reading server datagram");
-        let n = socket
-            .recv(&mut buffer)
-            .await
-            .context("unable to read server datagram")?;
-        debug!("forwarding server datagram");
-        // TODO: Buffer this and similar to reduce syscalls if perf becomes an issue
-        vsock
-            .write_u16(n as _)
-            .await
-            .context("unable to write server datagram size")?;
-        vsock
-            .write_all(&buffer[..n])
-            .await
-            .context("unable to write server datagram")?;
+    // Ends when the host closes the client's connection.
+    let to_service = async {
+        loop {
+            let n = match vsock_read.read_u16().await {
+                Ok(n) => n as usize,
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e).context("unable to read client datagram size"),
+            };
+            let mut datagram = vec![0u8; n];
+            vsock_read
+                .read_exact(&mut datagram)
+                .await
+                .context("unable to read client datagram")?;
+            if let Err(e) = socket.send_to(&datagram, &internal_address).await {
+                debug!(size = n, "client datagram lost: {e}");
+            }
+        }
+    };
+
+    let to_client = async {
+        loop {
+            let datagram = match receive(&socket).await {
+                Ok(datagram) => datagram,
+                Err(e) => {
+                    debug!("unable to receive server datagram: {e}");
+                    sleep(UDP_ERROR_PAUSE).await;
+                    continue;
+                }
+            };
+            // TODO: Buffer this and similar to reduce syscalls if perf becomes an issue
+            vsock_write
+                .write_u16(datagram.len() as _)
+                .await
+                .context("unable to write server datagram size")?;
+            vsock_write
+                .write_all(&datagram)
+                .await
+                .context("unable to write server datagram")?;
+        }
+    };
+
+    select! {
+        r = to_service => r,
+        r = to_client => r,
     }
 }

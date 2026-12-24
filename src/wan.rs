@@ -9,11 +9,15 @@
 //! is reported *refused*.
 //!
 //! smoltcp is poll-driven and not async, so the stack runs on a dedicated thread
-//! and is reached from the tokio side via channels.
+//! and is reached from the tokio side via channels and in-memory streams. All of
+//! them are bounded: a guest can have very little memory.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::Instant as StdInstant;
 
@@ -26,6 +30,8 @@ use smoltcp::socket::{raw, tcp};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpProtocol, IpVersion};
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 /// How long to wait for a SYN-ACK before declaring a port filtered (DROP).
@@ -34,6 +40,13 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const MAX_WAIT: SmolDuration = SmolDuration::from_millis(5);
 /// Per-socket buffer size.
 const SOCK_BUF: usize = 64 * 1024;
+/// Bytes held between a socket and the host, each way.
+const CONN_BUF: usize = 64 * 1024;
+/// Packets or frames held for a host that is slow to take them.
+const PACKET_QUEUE: usize = 256;
+/// How long a connection whose host side has gone may make no progress before it
+/// is reset. The kernel gives an orphaned connection the same time.
+const GONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Why a WAN connect did not yield a usable stream.
 #[derive(Debug, Error)]
@@ -86,13 +99,12 @@ impl WanConfig {
     }
 }
 
-/// A live WAN connection bridged to the smoltcp stack.
-pub struct WanConn {
-    /// Bytes from the host → write into the WAN socket.
-    pub to_wan: mpsc::UnboundedSender<Vec<u8>>,
-    /// Bytes from the WAN socket → forward to the host. `None` = EOF.
-    pub from_wan: mpsc::UnboundedReceiver<Vec<u8>>,
-}
+/// A live WAN connection, as a byte stream. Shutting down its write side, or
+/// dropping it, sends a FIN to the service; end of file is the service's FIN.
+///
+/// It holds at most [`CONN_BUF`] bytes each way. When it is full the stack stops
+/// reading its socket, so that TCP's own flow control slows the sender down.
+pub type WanConn = DuplexStream;
 
 /// A raw L3 channel bridged to a smoltcp raw (IPv4) socket: whole IP packets in
 /// both directions. The host supplies complete IP packets (header + payload);
@@ -100,9 +112,9 @@ pub struct WanConn {
 /// GRE, AH, ...) traverse the firmware's `INPUT -i <iface>` chain.
 pub struct RawConn {
     /// IP packets from the host → emit on the interface.
-    pub to_stack: mpsc::UnboundedSender<Vec<u8>>,
+    pub to_stack: mpsc::Sender<Vec<u8>>,
     /// IP packets received for this protocol → forward to the host.
-    pub from_stack: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub from_stack: mpsc::Receiver<Vec<u8>>,
 }
 
 /// A live L2 bridge to the interface's tap: whole Ethernet frames in both
@@ -111,9 +123,9 @@ pub struct RawConn {
 /// (scapy/nmap/tap+netns/VPN clients) drive the firmware's `INPUT -i <iface>`.
 pub struct L2Conn {
     /// Ethernet frames from the host → inject into the tap (guest RX).
-    pub to_tap: mpsc::UnboundedSender<Vec<u8>>,
+    pub to_tap: mpsc::Sender<Vec<u8>>,
     /// Ethernet frames the guest emitted → forward to the host.
-    pub from_tap: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub from_tap: mpsc::Receiver<Vec<u8>>,
 }
 
 /// Command sent to the stack thread.
@@ -191,13 +203,13 @@ impl WanStack {
 struct TeeDevice {
     inner: TunTapInterface,
     /// When an L2 session is active, each received frame is cloned here.
-    rx_tap: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    rx_tap: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 /// RxToken that clones the frame to the L2 channel before handing it to smoltcp.
 struct TeeRxToken<R: RxToken> {
     inner: R,
-    rx_tap: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    rx_tap: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 impl<R: RxToken> RxToken for TeeRxToken<R> {
@@ -205,7 +217,9 @@ impl<R: RxToken> RxToken for TeeRxToken<R> {
         let rx_tap = self.rx_tap;
         self.inner.consume(|buf| {
             if let Some(tx) = &rx_tap {
-                let _ = tx.send(buf.to_vec());
+                // Lost when the host is too slow to take it: this is a wire, and
+                // the stack must not wait for the host.
+                let _ = tx.try_send(buf.to_vec());
             }
             f(buf)
         })
@@ -327,21 +341,25 @@ struct Conn {
     /// Reply channel + the WanConn to hand back, taken on establish/fail.
     resp: Option<oneshot::Sender<Result<WanConn, ConnError>>>,
     payload: Option<WanConn>,
-    /// Host → WAN bytes awaiting the socket tx buffer.
-    rx_to_wan: mpsc::UnboundedReceiver<Vec<u8>>,
-    /// WAN → host bytes.
-    tx_from_wan: mpsc::UnboundedSender<Vec<u8>>,
-    pending: Vec<u8>,
-    pending_off: usize,
-    closing: bool,
+    /// Our end of the WanConn.
+    host: DuplexStream,
+    /// The host has no more bytes to send.
+    host_eof: bool,
+    /// The service has no more bytes to send, and the host has been told.
+    wan_eof: bool,
+    /// Set when neither side of the WanConn is in use any more: since when, and
+    /// how many bytes were still unsent then.
+    gone: Option<(StdInstant, usize)>,
+    /// Reset; to be removed after the next poll, which sends the RST.
+    aborted: bool,
 }
 
 /// Per-raw-socket bookkeeping on the stack thread.
 struct RawState {
     /// Host → stack IP packets awaiting emission.
-    rx_to_stack: mpsc::UnboundedReceiver<Vec<u8>>,
+    rx_to_stack: mpsc::Receiver<Vec<u8>>,
     /// Stack → host received IP packets.
-    tx_from_stack: mpsc::UnboundedSender<Vec<u8>>,
+    tx_from_stack: mpsc::Sender<Vec<u8>>,
 }
 
 /// The smoltcp poll loop (runs on its own thread).
@@ -421,7 +439,7 @@ fn run_stack(
     let mut conns: HashMap<SocketHandle, Conn> = HashMap::new();
     let mut raws: HashMap<SocketHandle, RawState> = HashMap::new();
     // Host → tap frame injector for the active L2 session (at most one).
-    let mut l2_inject: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
+    let mut l2_inject: Option<mpsc::Receiver<Vec<u8>>> = None;
     let mut next_port: u16 = 49152;
 
     let _ = ready_tx.send(Ok(()));
@@ -454,8 +472,8 @@ fn run_stack(
                 }
                 Ok(Command::OpenL2 { resp }) => {
                     // host → tap (inject) and tap → host (tee) channels.
-                    let (to_tap_tx, to_tap_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                    let (from_tap_tx, from_tap_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                    let (to_tap_tx, to_tap_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
+                    let (from_tap_tx, from_tap_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
                     l2_inject = Some(to_tap_rx);
                     device.inner.rx_tap = Some(from_tap_tx);
                     info!(iface = cfg.iface, "L2 bridge session opened");
@@ -547,33 +565,44 @@ fn open_connection(
     }
     let handle = sockets.add(socket);
 
-    let (to_tx, to_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (from_tx, from_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (payload, host) = tokio::io::duplex(CONN_BUF);
     conns.insert(
         handle,
         Conn {
             started: StdInstant::now(),
             established: false,
             resp: Some(resp),
-            payload: Some(WanConn {
-                to_wan: to_tx,
-                from_wan: from_rx,
-            }),
-            rx_to_wan: to_rx,
-            tx_from_wan: from_tx,
-            pending: Vec::new(),
-            pending_off: 0,
-            closing: false,
+            payload: Some(payload),
+            host,
+            host_eof: false,
+            wan_eof: false,
+            gone: None,
+            aborted: false,
         },
     );
     debug!(port, local_port, "WAN connect armed");
 }
 
+/// The stack thread polls its ends of the connections again and again, so there
+/// is nothing to wake.
+struct NoWake;
+
+impl Wake for NoWake {
+    fn wake(self: Arc<Self>) {}
+}
+
 fn service_conns(sockets: &mut SocketSet, conns: &mut HashMap<SocketHandle, Conn>) {
     let mut to_remove: Vec<SocketHandle> = Vec::new();
+    let waker = Waker::from(Arc::new(NoWake));
+    let mut cx = Context::from_waker(&waker);
 
     for (handle, conn) in conns.iter_mut() {
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
+
+        if conn.aborted {
+            to_remove.push(*handle);
+            continue;
+        }
 
         // Establishment / failure detection.
         if !conn.established {
@@ -600,53 +629,68 @@ fn service_conns(sockets: &mut SocketSet, conns: &mut HashMap<SocketHandle, Conn
             }
         }
 
-        // Host → WAN: pull from the channel into the pending buffer, then push
-        // as much as the socket tx buffer accepts.
-        loop {
-            match conn.rx_to_wan.try_recv() {
-                Ok(data) => conn.pending.extend_from_slice(&data),
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    conn.closing = true;
-                    break;
+        // Host → WAN: take only what the socket has room for.
+        while !conn.host_eof && socket.can_send() {
+            let host = Pin::new(&mut conn.host);
+            let taken = socket.send(|room| {
+                let mut room = ReadBuf::new(room);
+                match host.poll_read(&mut cx, &mut room) {
+                    Poll::Ready(_) => (room.filled().len(), Some(room.filled().len())),
+                    Poll::Pending => (0, None),
                 }
-            }
-        }
-        while socket.can_send() && conn.pending_off < conn.pending.len() {
-            match socket.send_slice(&conn.pending[conn.pending_off..]) {
-                Ok(0) => break,
-                Ok(n) => conn.pending_off += n,
-                Err(_) => {
-                    to_remove.push(*handle);
-                    break;
+            });
+            match taken {
+                Ok(Some(0)) => {
+                    conn.host_eof = true;
+                    // Sends what is buffered and then a FIN. The service can
+                    // still answer.
+                    socket.close();
                 }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
             }
-        }
-        if conn.pending_off > 0 && conn.pending_off == conn.pending.len() {
-            conn.pending.clear();
-            conn.pending_off = 0;
-        }
-        if conn.closing && conn.pending_off >= conn.pending.len() {
-            socket.close();
         }
 
-        // WAN → host.
-        while socket.can_recv() {
-            match socket.recv(|buf| {
-                let v = buf.to_vec();
-                (v.len(), v)
-            }) {
-                Ok(v) => {
-                    if conn.tx_from_wan.send(v).is_err() {
-                        socket.close();
-                        break;
+        // WAN → host: leave in the socket what the host has no room for.
+        while !conn.wan_eof && socket.can_recv() {
+            let host = Pin::new(&mut conn.host);
+            let taken = socket.recv(|data| match host.poll_write(&mut cx, data) {
+                Poll::Ready(Ok(n)) => (n, n),
+                Poll::Ready(Err(_)) => (data.len(), data.len()), // nobody reads it
+                Poll::Pending => (0, 0),
+            });
+            if !matches!(taken, Ok(n) if n > 0) {
+                break;
+            }
+        }
+        if !conn.wan_eof && !socket.may_recv() {
+            conn.wan_eof = true;
+            let _ = Pin::new(&mut conn.host).poll_shutdown(&mut cx);
+        }
+
+        // With the host gone, give the service some time to take the rest, for
+        // as long as it does take some.
+        let gone = if conn.wan_eof {
+            conn.host_eof
+        } else {
+            matches!(Pin::new(&mut conn.host).poll_write(&mut cx, &[]), Poll::Ready(Err(_)))
+        };
+        if gone {
+            let unsent = socket.send_queue();
+            match conn.gone {
+                Some((since, before)) if before == unsent => {
+                    if since.elapsed() > GONE_TIMEOUT {
+                        socket.abort();
+                        conn.aborted = true;
+                        continue;
                     }
                 }
-                Err(_) => break,
+                _ => conn.gone = Some((StdInstant::now(), unsent)),
             }
         }
 
-        if conn.established && socket.state() == tcp::State::Closed {
+        // Closed, and nothing left that the host could still read.
+        if socket.state() == tcp::State::Closed && (conn.wan_eof || gone) {
             to_remove.push(*handle);
         }
     }
@@ -678,8 +722,8 @@ fn open_raw(
     let socket = raw::Socket::new(IpVersion::Ipv4, IpProtocol::from(proto), rx_buf, tx_buf);
     let handle = sockets.add(socket);
 
-    let (to_tx, to_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (from_tx, from_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (to_tx, to_rx) = mpsc::channel::<Vec<u8>>(RAW_META);
+    let (from_tx, from_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
     raws.insert(
         handle,
         RawState {
@@ -701,7 +745,9 @@ fn service_raws(sockets: &mut SocketSet, raws: &mut HashMap<SocketHandle, RawSta
         let socket = sockets.get_mut::<raw::Socket>(*handle);
 
         // Host → stack: emit each supplied IP packet (smoltcp frames L2 + ARPs).
-        loop {
+        // Packets wait in the channel, and then with the host, while the socket
+        // is full.
+        while socket.can_send() {
             match st.rx_to_stack.try_recv() {
                 Ok(pkt) => {
                     if let Err(e) = socket.send_slice(&pkt) {
@@ -720,9 +766,11 @@ fn service_raws(sockets: &mut SocketSet, raws: &mut HashMap<SocketHandle, RawSta
         while socket.can_recv() {
             match socket.recv() {
                 Ok(pkt) => {
-                    let v = pkt.to_vec();
-                    if st.tx_from_stack.send(v).is_err() {
-                        to_remove.push(*handle);
+                    // A full queue loses the packet, as a full link would.
+                    if let Err(TrySendError::Closed(_)) = st.tx_from_stack.try_send(pkt.to_vec()) {
+                        if !to_remove.contains(handle) {
+                            to_remove.push(*handle);
+                        }
                         break;
                     }
                 }
@@ -952,6 +1000,152 @@ mod tests {
         // worse, leave offset 16 zero on big-endian).
         assert_eq!(&ifr[18..24], &[0u8; 6]);
         assert_eq!(tap_ifr_flags().len(), 2);
+    }
+
+    /// A stack that talks to itself: `conns` on one side, and a plain listening
+    /// socket as the service on the other.
+    struct Loop {
+        device: smoltcp::phy::Loopback,
+        iface: Interface,
+        sockets: SocketSet<'static>,
+        conns: HashMap<SocketHandle, Conn>,
+        service: SocketHandle,
+        base: StdInstant,
+    }
+
+    impl Loop {
+        fn connected() -> (Self, WanConn) {
+            let base = StdInstant::now();
+            let ip = Ipv4Addr::LOCALHOST;
+            let cfg = WanConfig::new("test".into(), ip, ip, 8);
+            let mut device = smoltcp::phy::Loopback::new(Medium::Ethernet);
+            let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(cfg.mac)));
+            let mut iface = Interface::new(config, &mut device, smol_now(base));
+            iface.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(ip), 8)).unwrap());
+            let buf = || tcp::SocketBuffer::new(vec![0u8; SOCK_BUF]);
+            let mut service = tcp::Socket::new(buf(), buf());
+            service.listen(80).unwrap();
+            let mut sockets = SocketSet::new(vec![]);
+            let service = sockets.add(service);
+            let mut conns = HashMap::new();
+            let (resp, mut ready) = oneshot::channel();
+            open_connection(&mut iface, &mut sockets, &mut conns, &cfg, &mut 49152, 80, resp);
+            let mut l = Self { device, iface, sockets, conns, service, base };
+            let conn = loop {
+                l.run();
+                if let Ok(c) = ready.try_recv() {
+                    break c.unwrap();
+                }
+            };
+            (l, conn)
+        }
+
+        fn run(&mut self) {
+            for _ in 0..20 {
+                self.iface.poll(smol_now(self.base), &mut self.device, &mut self.sockets);
+                service_conns(&mut self.sockets, &mut self.conns);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        fn service(&mut self) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut(self.service)
+        }
+    }
+
+    fn with_cx<T>(f: impl FnOnce(&mut Context) -> T) -> T {
+        f(&mut Context::from_waker(&Waker::from(Arc::new(NoWake))))
+    }
+
+    fn write(conn: &mut WanConn, data: &[u8]) -> usize {
+        match with_cx(|cx| Pin::new(conn).poll_write(cx, data)) {
+            Poll::Ready(n) => n.unwrap(),
+            Poll::Pending => 0,
+        }
+    }
+
+    /// `None` when there is nothing yet, `Some(0)` at end of file.
+    fn read(conn: &mut WanConn, buf: &mut [u8]) -> Option<usize> {
+        let mut buf = ReadBuf::new(buf);
+        match with_cx(|cx| Pin::new(conn).poll_read(cx, &mut buf)) {
+            Poll::Ready(r) => r.map(|()| Some(buf.filled().len())).unwrap(),
+            Poll::Pending => None,
+        }
+    }
+
+    fn pattern(from: usize, len: usize) -> Vec<u8> {
+        (from..from + len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn upload_waits_for_a_service_that_does_not_read() {
+        let (mut l, mut conn) = Loop::connected();
+        let mut sent = 0;
+        for _ in 0..200 {
+            sent += write(&mut conn, &pattern(sent, 32768));
+            l.run();
+        }
+        assert!(sent <= CONN_BUF + 2 * SOCK_BUF, "took {sent} bytes nobody reads");
+        // Nothing of what was taken is lost, and the answer still gets through
+        // after the host has shut down its side.
+        with_cx(|cx| Pin::new(&mut conn).poll_shutdown(cx)).map(Result::unwrap).is_ready();
+        let mut got = Vec::new();
+        while l.service().may_recv() {
+            l.service().recv(|d| (d.len(), got.extend_from_slice(d))).ok();
+            l.run();
+        }
+        assert!(got == pattern(0, sent), "got {} of {sent} bytes", got.len());
+        l.service().send_slice(b"answer").unwrap();
+        l.service().close();
+        l.run();
+        let mut buf = [0u8; 100];
+        assert_eq!(read(&mut conn, &mut buf), Some(6));
+        assert_eq!(read(&mut conn, &mut buf), Some(0));
+    }
+
+    #[test]
+    fn download_waits_for_a_host_that_does_not_read() {
+        let (mut l, mut conn) = Loop::connected();
+        let mut sent = 0;
+        for _ in 0..200 {
+            let data = pattern(sent, 32768);
+            sent += l.service().send_slice(&data).unwrap();
+            l.run();
+        }
+        assert!(sent <= CONN_BUF + 2 * SOCK_BUF, "took {sent} bytes nobody reads");
+        // The service's FIN arrives as end of file, after all the data.
+        l.service().close();
+        let (mut got, mut buf) = (Vec::new(), vec![0u8; 5000]);
+        loop {
+            match read(&mut conn, &mut buf) {
+                Some(0) => break,
+                Some(n) => got.extend_from_slice(&buf[..n]),
+                None => l.run(),
+            }
+        }
+        assert!(got == pattern(0, sent), "got {} of {sent} bytes", got.len());
+        drop(conn);
+        l.run();
+        l.run();
+        assert!(l.conns.is_empty(), "the finished connection is still there");
+    }
+
+    #[test]
+    fn a_stuck_connection_without_a_host_is_reset() {
+        let (mut l, mut conn) = Loop::connected();
+        for _ in 0..50 {
+            write(&mut conn, &[0; 32768]);
+            l.run();
+        }
+        drop(conn);
+        l.run();
+        let c = l.conns.values_mut().next().expect("dropped data that could still be taken");
+        let (since, unsent) = c.gone.expect("did not notice that the host is gone");
+        c.gone = Some((since - GONE_TIMEOUT, unsent));
+        l.run();
+        assert!(l.conns.is_empty());
+        l.run();
+        assert_eq!(l.service().state(), tcp::State::Closed, "the service was not told");
     }
 
     #[test]
